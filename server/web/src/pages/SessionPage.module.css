@@ -127,6 +127,32 @@
   cursor: not-allowed;
 }
 
+.sendNowBtn {
+  padding: 10px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: none;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sendNowBtn:hover:not(:disabled) {
+  background: var(--bg-secondary);
+}
+
+.sendNowBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.notice {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--danger);
+}
+
 .interruptBtn {
   padding: 10px 14px;
   border: 1px solid var(--border);

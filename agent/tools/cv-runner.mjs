@@ -33,7 +33,7 @@ import { dirname, join } from "node:path";
 import { homedir, hostname, tmpdir } from "node:os";
 import * as cv from "./cv-core.mjs";
 import { VALIDATION_PREFIX, NO_AUTO_VALIDATE, isValidationTask, validationExemption } from "./cv-validation.mjs";
-import { CONTINUE_PREFIX, completionOutcome, staleContinuation, commitCheck, preserveRef, refsAt, transcriptFiles } from "./cv-reap.mjs";
+import { CONTINUE_PREFIX, completionOutcome, staleContinuation, commitCheck, branchCheck, preserveRef, refsAt, transcriptFiles } from "./cv-reap.mjs";
 import { escalateOnTask } from "./cv-escalate.mjs";
 import { watchStartup } from "./cv-startup.mjs";
 
@@ -120,6 +120,20 @@ const CHARTER_PATH = arg("charter");
 const COMMITS = arg("commits", "allowed");
 if (!["allowed", "forbidden", "local"].includes(COMMITS)) {
   console.error(`--commits must be "allowed", "forbidden" or "local", got ${JSON.stringify(COMMITS)}`);
+  process.exit(2);
+}
+// The branches this lane's workers may commit on, as a git branch glob (e.g.
+// "my-fleet-xps13-*" for a ipsum-fleet execution site, whose fleet repo accepts
+// nothing else). A commit the worker made on any other branch, or on a
+// detached HEAD, is a CHARTER VIOLATION at the reap: escalated, kept on a
+// rescue ref, and no validation is minted for the task.
+const COMMIT_BRANCHES = arg("commit-branches");
+if (COMMIT_BRANCHES !== undefined && !/^[A-Za-z0-9._\/*-]+$/.test(COMMIT_BRANCHES)) {
+  console.error(`--commit-branches must be a branch glob like 'my-fleet-xps13-*', got ${JSON.stringify(COMMIT_BRANCHES)}`);
+  process.exit(2);
+}
+if (COMMIT_BRANCHES && COMMITS === "forbidden") {
+  console.error("--commit-branches and --commits forbidden contradict each other; give one");
   process.exit(2);
 }
 // Where the workers' transcripts are: the config folder cv-spawn gives them.
@@ -243,6 +257,7 @@ if (!SLOT || !WORKDIR) {
   console.error("                     [--attach | --attach-rw]   watch the worker in this terminal");
   console.error("                     [--validate]               enqueue a check after each completed task");
   console.error("                     [--fleet <name>]           only bound by bare HALTs and HALT[<name>]");
+  console.error("                     [--commit-branches <glob>] workers may commit only on these branches (else no validation)");
   console.error("                     [--model M]                model for workers this slot spawns");
   console.error("                     [--validate-model M]       model for VALIDATE tasks (default: --model)");
   console.error("                     [--effort L]               low|medium|high|xhigh|max");
@@ -950,6 +965,8 @@ async function runTask(task) {
       // seat's behalf. The escalation is how a human learns to publish it.
       const commits = await checkCommits(task);
       if (commits) await escalate(task, `reaped, but ${commits}`);
+      const branchViolation = await checkBranches(task);
+      if (branchViolation) await escalate(task, branchViolation);
       await tmux("kill-session", "-t", task.worker);
       // Killing the session drops any attached client, handing this terminal
       // back. Give that a beat to land before writing, so the completion line
@@ -968,7 +985,8 @@ async function runTask(task) {
       }
       const record = await readReapRecord(task);
       await promoteContinuations(task, record.replies);
-      if (VALIDATE) await enqueueValidation(task, record.outcome);
+      if (VALIDATE && !branchViolation) await enqueueValidation(task, record.outcome);
+      else if (VALIDATE) log(`#${task.id}: NO validation minted: its commits break --commit-branches ${COMMIT_BRANCHES}.`);
       return;
     }
 
@@ -1097,6 +1115,26 @@ async function runTask(task) {
 // --commits rule? Logs what it finds, writes a rescue ref for what is at risk,
 // and returns the escalation text, or null when there is nothing to escalate.
 // Commits someone else made in a shared checkout are logged, never escalated.
+// --commit-branches: the escalation text when the worker committed outside the
+// lane's branches (its commits kept on a rescue ref), else null.
+async function checkBranches(task) {
+  if (!COMMIT_BRANCHES) return null;
+  const transcript = task.sessionId ? transcriptFiles(CLAUDE_HOME, task.sessionId) : null;
+  const b = await branchCheck(WORKDIR, task.refsAtSpawn, transcript, COMMIT_BRANCHES);
+  if (b.kind === "quiet") {
+    log(`#${task.id}: --commit-branches: ${b.why}`);
+    return null;
+  }
+  const head = await refsAt(WORKDIR);
+  const kept = head?.[0] ? await preserveRef(WORKDIR, `${task.worker}-branches`, head[0]) : null;
+  log(`⛔ #${task.id}: --commit-branches ${COMMIT_BRANCHES}: ${b.kind === "violation" ? "CHARTER VIOLATION" : "UNVERIFIABLE"} — ${b.why}`);
+  return (
+    `${b.kind === "violation" ? "CHARTER VIOLATION" : "COMMIT BRANCHES UNVERIFIABLE"}: ${task.worker}: ${b.why}. ` +
+    `This lane may commit only on ${COMMIT_BRANCHES}. No validation is minted for this task; nothing was pushed by the runner` +
+    (kept ? ` (HEAD kept at ${kept}).` : ".")
+  );
+}
+
 async function checkCommits(task) {
   const transcript = task.sessionId ? transcriptFiles(CLAUDE_HOME, task.sessionId) : null;
   const c = await commitCheck(WORKDIR, task.refsAtSpawn, transcript, COMMITS);

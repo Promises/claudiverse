@@ -44,7 +44,9 @@ The hook event describes the seat's latest transition: `SessionStart`, `Stop` an
 
 ### Prompt routing
 
-`Room.send_message/2` (used by the `cv_send` tool through `POST /api/notify/send`, and by the observer channel event `send_message`) is reject-busy: it delivers only if the Room's `idle` flag is true; otherwise it returns `{:busy, hint}` and nothing is queued. `Room.force_message/2` skips the idle check (`POST /api/notify/send` with `"force": true`, which requires an app token, otherwise 403). Both set `idle: false` and `readiness_known: true` after delivering. The notifications Router delivers its pings through the same reject-busy `send_message` ([notifications.md](notifications.md)).
+`Room.send_message/3` (used by the `cv_send` tool through `POST /api/notify/send`, and by the observer channel event `send_message`) is reject-busy: it delivers only if the Room's `idle` flag is true; otherwise it returns `{:busy, hint}` and nothing is queued. `Room.force_message/3` skips the idle check (`POST /api/notify/send` or channel `send_message` with `force` or `interrupt`, which require an app token, otherwise 403 or an error reply). Both set `idle: false` and `readiness_known: true` after delivering.
+
+Both take an optional `meta`, `%{id: message_id, interrupt: bool}`, which an app token's send carries (an `api` token's send has none). Only the inbox route uses it: the queued item is then `%{"text" => content, "id" => message_id}`, plus `"interrupt" => true` for a Send now, instead of the bare text. The channel and the sidecar routes get the text alone, and so does a stale inbox's queue when it is handed to the sidecar. The notifications Router delivers its pings through the same reject-busy `send_message` ([notifications.md](notifications.md)).
 
 A delivered prompt takes the first route that applies:
 
@@ -219,10 +221,12 @@ Query parameters (all optional):
 | `event` | The hook event that started this poller: `SessionStart`, `UserPromptSubmit`, `Stop`, `Notification`. Other values are ignored. |
 | `host`, `fleet`, `origin`, `working_directory` | Placement of a seat with no sidecar; non-empty strings are written to the row when they differ. |
 | `notify` | `1` or `0` sets the row's `can_notify`. |
+| `format` | `json` (claudiverse-seat 0.12.0+): answer a 200 as JSON, with each prompt's message id and interrupt flag. Without it, `text/plain` as before. |
 
 | Status | Body | Meaning |
 |---|---|---|
-| 200 | `text/plain`: prompts oldest first, separated by a blank line | One or more prompts. |
+| 200 | `text/plain`: prompts oldest first, separated by a blank line | One or more prompts. A Send now is a plain prompt here: an older mod runs it as a Send. |
+| 200 | `application/json` (with `format=json`): `{"prompts": [{"text", "id"?, "interrupt"?}]}`, oldest first | One or more prompts. `id` is the app send's `message_id`; `interrupt` is present, and `true`, for a Send now only. A prompt from any other sender is `{"text": "..."}`. |
 | 204 | empty | Nothing arrived within `wait`; poll again. |
 | 205 | empty | Interrupt: press Escape in the seat's pane, then poll again. |
 | 409 | empty | A newer poll for this seat replaced this one; stop. |
@@ -234,6 +238,10 @@ curl -i "https://claudiverse.example/api/seats/lorem-w1/inbox?wait=50&event=Stop
 # content-type: text/plain
 #
 # Please rebase onto main and rerun the tests.
+
+curl -s "https://claudiverse.example/api/seats/lorem-w1/inbox?wait=50&event=Stop&format=json" \
+  -H "Authorization: Bearer $TOKEN"
+# {"prompts":[{"text":"Stop and fix the build first.","id":"q1Yb0Zk3dW8mNc4x","interrupt":true}]}
 ```
 
 ### GET /api/seats/whoami
@@ -259,7 +267,7 @@ curl "https://claudiverse.example/api/seats/whoami?title=lorem-w1" -H "Authoriza
 
 ### Related endpoints and events
 
-- `POST /api/notify/send` `{session_id, content, force?}` delivers a prompt (`cv_send`). Response `status` is `delivered`, `busy` (with `hint`), `error` ("not connected"), `stopped` (row not running; includes `live_session_id`), or `refused` (slash command to a mod seat). `GET /api/notify/status?session_id=<id>` returns the Room status described above, or `{"idle": false, "sidecar_connected": false, "status": "not_connected"}` if there is no Room.
+- `POST /api/notify/send` `{session_id, content, force?, interrupt?}` delivers a prompt (`cv_send`, the apps' Send). Response `status` is `delivered` (with `message_id` for an app token), `busy` (with `hint`), `error` ("not connected"), `stopped` (row not running; includes `live_session_id`), or `refused` (slash command to a mod seat). `GET /api/notify/status?session_id=<id>` returns the Room status described above, or `{"idle": false, "sidecar_connected": false, "status": "not_connected"}` if there is no Room.
 - Channel `session:<id>`, observer events `send_message` (reply `{status: "delivered"}`, `{status: "busy", hint}` or `{status: "error", error: "not connected"}`) and `interrupt`; server events `message`, `session_ended`.
 
 ## Failure modes and troubleshooting

@@ -12,7 +12,7 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   require Logger
 
-  alias ClaudiverseServer.Sessions
+  alias ClaudiverseServer.{HeldMessages, Repo, Sessions}
   alias ClaudiverseServer.Notifications.Router
   alias ClaudiverseServer.QuestionHolds
   alias ClaudiverseServer.SeatLinks
@@ -64,6 +64,15 @@ defmodule ClaudiverseServer.Sessions.Room do
     # The seat's background work (shells, monitors, subagents, workflows) as
     # the mod last reported it: a {type: "background_tasks"} row's tasks.
     background_tasks: [],
+    # The seat's own prompt queue (the apps' Outbox) as the mod last reported
+    # it: a {type: "prompt_queue"} row's queue.
+    prompt_queue: [],
+    # An app's Sends held while the seat works, oldest first, each
+    # %{id, text, held_at, deliver_at} (queue_message/3).
+    held: [],
+    # An app's sends of the last 120 s, newest first, %{id, text, csid, kind,
+    # at}: what a retry of one is recognised by (app_send/5).
+    recent_sends: [],
     pending_permissions: %{},
     sequence: 1,
     last_task_sig: nil,
@@ -95,9 +104,12 @@ defmodule ClaudiverseServer.Sessions.Room do
   the send is REJECTED, not queued: returns `{:busy, hint}` so the caller holds
   it and re-decides on the agent's next idle, rather than landing a possibly
   stale message on a working agent. Idle agents get it immediately (`:delivered`).
+
+  `meta` (an app's send: `%{id: message_id, interrupt: bool}`) reaches an
+  inbox seat with the text (see `deliver_prompt/3`); other paths get the text.
   """
-  def send_message(session_id, content) do
-    GenServer.call(via(session_id), {:send_message, content})
+  def send_message(session_id, content, meta \\ %{}) do
+    GenServer.call(via(session_id), {:send_message, content, meta})
   catch
     :exit, _ -> {:error, :not_connected}
   end
@@ -106,13 +118,43 @@ defmodule ClaudiverseServer.Sessions.Room do
   Deliver `content` even if the seat is busy — the app's force send. Takes the
   same path as `send_message/2` (channel, else sidecar) without the idle check;
   a busy seat queues it like a prompt typed mid-turn. Only NotifyController
-  calls this, and only for an "app" token.
+  calls this, and only for an "app" token. `meta` as for `send_message/3`.
   """
-  def force_message(session_id, content) do
-    GenServer.call(via(session_id), {:force_message, content})
+  def force_message(session_id, content, meta \\ %{}) do
+    GenServer.call(via(session_id), {:force_message, content, meta})
   catch
     :exit, _ -> {:error, :not_connected}
   end
+
+  @doc """
+  An app's Send (force, not interrupt), with its cancel window. An idle seat
+  gets it at once (`:delivered`), after anything still held. A busy one does
+  not: it is HELD (`{:held, item}`, item %{"id", "text", "held_at",
+  "deliver_at"}) and delivered, as a force send with its id, when the seat
+  goes idle or its window ends (15 s), whichever is first, held messages in
+  send order. Until then `cancel_held/2` takes it back and `held_now/2` sends
+  it at once with interrupt. Viewers see the held list as a
+  `{type: "held_messages", held}` message (the whole list, replacing the last)
+  and in the replay. `meta` must carry the message's `id`.
+  """
+  def queue_message(session_id, content, %{id: id} = meta) when is_binary(id) do
+    GenServer.call(via(session_id), {:queue_message, content, meta})
+  catch
+    :exit, _ -> {:error, :not_connected}
+  end
+
+  @doc "Take back held message `id`: `:cancelled` (never delivered), `:too_late` (gone out), or `:unknown`."
+  def cancel_held(session_id, id), do: GenServer.call(via(session_id), {:cancel_held, id})
+
+  @doc """
+  Send held message `id` now, with interrupt (the seat ends its turn, then
+  runs it); the messages held before it go out ahead of it. `:delivered`,
+  `:too_late`, `:cancelled` or `:unknown`.
+  """
+  def held_now(session_id, id), do: GenServer.call(via(session_id), {:held_now, id})
+
+  @doc "A new id for an app's send (url-safe): the seat's prompt_queue row names it."
+  def message_id, do: Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
   @doc "Inject content unconditionally (Router ping delivery — bypasses reject-busy)."
   def inject(session_id, content) do
@@ -253,12 +295,13 @@ defmodule ClaudiverseServer.Sessions.Room do
   @doc """
   The agent side of a replay: the agent_* rows (oldest first), the latest
   agent list, how many of its agents are working, and the seat's background
-  work (shells, monitors, ...) as last reported. Empty without a Room.
+  work (shells, monitors, ...) and its prompt queue as last reported. Empty
+  without a Room.
   """
   def get_agent_replay(session_id) do
     GenServer.call(via(session_id), :get_agent_replay)
   catch
-    :exit, _ -> %{messages: [], agents: [], busy_agents: 0, background_tasks: []}
+    :exit, _ -> %{messages: [], agents: [], busy_agents: 0, background_tasks: [], prompt_queue: [], held: []}
   end
 
   @doc """
@@ -333,11 +376,27 @@ defmodule ClaudiverseServer.Sessions.Room do
       message_buffer: Sessions.recent_payloads(session_id, @max_buffer_size),
       agent_buffer: Sessions.recent_agent_payloads(session_id, @max_agent_buffer),
       agents: Sessions.latest_agents(session_id),
-      background_tasks: Sessions.latest_background_tasks(session_id)
+      background_tasks: Sessions.latest_background_tasks(session_id),
+      prompt_queue: Sessions.latest_prompt_queue(session_id)
     }
 
     Process.send_after(self(), :liveness, liveness_ms())
-    {:ok, restore_idle(state)}
+    {:ok, state |> restore_idle() |> restore_held()}
+  end
+
+  # 🔴 A HELD MESSAGE IS NEVER DROPPED BY A RESTART. What this seat's last
+  # Room held (its rows still "held") is held again, with a fresh window: the
+  # seat may not be connected yet, and the window gives it time to be.
+  defp restore_held(state) do
+    case HeldMessages.held(state.session_id) do
+      [] ->
+        state
+
+      rows ->
+        Logger.info("[held] session=#{state.session_id}: #{length(rows)} held message(s) carried over a restart; delivered when it is idle, or in #{div(held_window_ms(), 1000)} s")
+        held = for r <- rows, do: arm(%{id: r.message_id, text: r.text, held_at: r.held_at})
+        %{state | held: held}
+    end
   end
 
   # Readiness is memory only, and a mod seat reports idle only when a turn
@@ -423,7 +482,7 @@ defmodule ClaudiverseServer.Sessions.Room do
   def handle_call(:get_agent_replay, _from, state) do
     {:reply,
      %{messages: Enum.reverse(state.agent_buffer), agents: state.agents, busy_agents: busy_agents(state.agents),
-       background_tasks: state.background_tasks}, state}
+       background_tasks: state.background_tasks, prompt_queue: state.prompt_queue, held: held_list(state)}, state}
   end
 
   def handle_call(:ended_by_machine, _from, state) do
@@ -455,9 +514,10 @@ defmodule ClaudiverseServer.Sessions.Room do
   # in its binary); any other seat through its sidecar, as before. Reject-busy
   # applies to both: channel text arriving mid-turn is treated as untrusted by
   # the model (measured), so idle-only delivery is required, not a courtesy.
-  def handle_call({:send_message, content}, _from, state) do
+  def handle_call({:send_message, content, meta}, _from, state) do
     if state.idle do
-      deliver_prompt(state, content)
+      state = deliver_held(state, length(state.held))
+      deliver_prompt(state, content, meta)
       {:reply, :delivered, %{state | idle: false, readiness_known: true}}
     else
       {:reply, {:busy, busy_hint(state)}, state}
@@ -475,10 +535,46 @@ defmodule ClaudiverseServer.Sessions.Room do
     {:noreply, %{state | pending_modes: Map.put(state.pending_modes, request_id, from)}}
   end
 
-  def handle_call({:force_message, content}, _from, state) do
-    deliver_prompt(state, content)
+  # Anything held goes out first: a Send now goes out after the Sends before it.
+  def handle_call({:force_message, content, meta}, _from, state) do
+    app_send(state, :now, content, meta, fn state ->
+      state = deliver_held(state, length(state.held))
+      deliver_prompt(state, content, meta)
+      {:delivered, %{state | idle: false, readiness_known: true}}
+    end)
+  end
 
-    {:reply, :delivered, %{state | idle: false, readiness_known: true}}
+  def handle_call({:queue_message, content, meta}, _from, state) do
+    app_send(state, :send, content, meta, &queue(&1, content, meta))
+  end
+
+  def handle_call({:cancel_held, id}, _from, state) do
+    case Enum.split_with(state.held, &(&1.id == id)) do
+      {[_], rest} ->
+        HeldMessages.mark(id, "cancelled")
+        Logger.info("[held] session=#{state.session_id}: #{id} cancelled")
+        # Cancelled: sending the same text again is meant, not a retry.
+        recent = Enum.reject(state.recent_sends, &(&1.id == id))
+        {:reply, :cancelled, announce_held(%{state | held: rest, recent_sends: recent})}
+
+      {[], _} ->
+        {:reply, settled(id), state}
+    end
+  end
+
+  def handle_call({:held_now, id}, _from, state) do
+    case Enum.find_index(state.held, &(&1.id == id)) do
+      nil ->
+        {:reply, settled(id), state}
+
+      i ->
+        # The ones before it, as sends; it, with interrupt.
+        state = deliver_held(state, i)
+        [item | rest] = state.held
+        deliver_prompt(state, item.text, %{id: item.id, interrupt: true})
+        HeldMessages.mark(item.id, "delivered")
+        {:reply, :delivered, announce_held(%{state | held: rest, idle: false, readiness_known: true})}
+    end
   end
 
 
@@ -534,10 +630,10 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   def handle_cast({:report_permission_mode, _}, state), do: {:noreply, state}
 
-  def handle_cast({:inbox_hint, event}, state), do: {:noreply, apply_inbox_hint(state, event)}
+  def handle_cast({:inbox_hint, event}, state), do: {:noreply, state |> apply_inbox_hint(event) |> release_held()}
 
   def handle_cast({:inbox_poll, event}, state) do
-    {:noreply, apply_inbox_hint(%{state | inbox_live: true, inbox_misses: 0}, event)}
+    {:noreply, %{state | inbox_live: true, inbox_misses: 0} |> apply_inbox_hint(event) |> release_held()}
   end
 
   def handle_cast(:anthropic_auth_upgrade, state) do
@@ -627,7 +723,7 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   def handle_cast({:mirror_messages, messages}, state) when is_list(messages) do
     state = Enum.reduce(messages, state, &process_mirrored_message/2)
-    {:noreply, mirror_is_alive(state)}
+    {:noreply, state |> mirror_is_alive() |> release_held()}
   end
 
   # --- Process monitors ---
@@ -698,6 +794,14 @@ defmodule ClaudiverseServer.Sessions.Room do
   end
 
   # Also a stale {:sidecar_gone, _}: the sidecar came back within its grace.
+  # A held message's window ended: it goes out, after any held before it.
+  def handle_info({:held_due, id}, state) do
+    case Enum.find_index(state.held, &(&1.id == id)) do
+      nil -> {:noreply, state}
+      i -> {:noreply, state |> deliver_held(i + 1) |> Map.merge(%{idle: false, readiness_known: true})}
+    end
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # --- Internal ---
@@ -794,6 +898,17 @@ defmodule ClaudiverseServer.Sessions.Room do
     broadcast(state.session_id, "message", message)
     tasks = if is_list(message["tasks"]), do: message["tasks"], else: []
     %{state | background_tasks: tasks, sequence: state.sequence + 1}
+  end
+
+  # The seat's prompt queue (claudiverse-seat 0.12.0: the apps' Outbox), the
+  # whole queue each time, replaced, never merged; stored and kept out of
+  # main's replay like background_tasks. Not a turn: readiness is untouched.
+  defp process_mirrored_message(%{"type" => "prompt_queue"} = message, state) do
+    message = Sessions.stamp_time(message, now_iso())
+    Sessions.create_message(%{type: "prompt_queue", payload: message, sequence: state.sequence, session_id: state.session_id})
+    broadcast(state.session_id, "message", message)
+    queue = if is_list(message["queue"]), do: message["queue"], else: []
+    %{state | prompt_queue: queue, sequence: state.sequence + 1}
   end
 
   # An agent's row: stored and sent to viewers, kept in the agent buffer, and
@@ -1047,14 +1162,134 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   defp question_delivery(_state, _message), do: :no_link
 
+  # --- held messages (queue_message/3) ---
+
+  defp held_window_ms, do: Application.get_env(:claudiverse_server, :held_window_ms, 15_000)
+
+  defp arm(item) do
+    Process.send_after(self(), {:held_due, item.id}, held_window_ms())
+    Map.put(item, :deliver_at, DateTime.add(DateTime.utc_now(), held_window_ms(), :millisecond))
+  end
+
+  defp held_item(item) do
+    %{"id" => item.id, "text" => item.text, "held_at" => iso_ms(item.held_at), "deliver_at" => iso_ms(item.deliver_at)}
+  end
+
+  defp held_list(state), do: Enum.map(state.held, &held_item/1)
+
+  defp iso_ms(%DateTime{} = t), do: t |> DateTime.truncate(:millisecond) |> DateTime.to_iso8601()
+
+  # Live only: never stored, so never in history.
+  defp announce_held(state) do
+    broadcast(state.session_id, "message", %{"type" => "held_messages", "held" => held_list(state)})
+    state
+  end
+
+  # An app's Send: at once to an idle seat (after anything held), else held.
+  defp queue(%{idle: true} = state, content, meta) do
+    state = deliver_held(state, length(state.held))
+    deliver_prompt(state, content, meta)
+    {:delivered, %{state | idle: false, readiness_known: true}}
+  end
+
+  defp queue(state, content, meta) do
+    held_at = DateTime.utc_now()
+    HeldMessages.prune(state.session_id)
+    HeldMessages.hold!(state.session_id, meta.id, content, held_at)
+    item = arm(%{id: meta.id, text: content, held_at: held_at})
+    state = %{state | held: state.held ++ [item]} |> announce_held()
+    {{:held, held_item(item)}, state}
+  end
+
+  # 🔴 A RETRY IS NOT A NEW MESSAGE. MEASURED 2026-10-16: an app that did not
+  # know "held" re-sent one message to vm_management-5185 27 times in 100 s,
+  # and every copy was held and delivered into Claude's queue. An app's send
+  # (`kind` :send or :now) that repeats one of the last @dedupe_ms, of the same
+  # kind, is answered with that one, `{:duplicate, id, reply}`, and does
+  # nothing: the same `client_send_id` when the request gave one, else the
+  # same text (for apps that send no id). A message still held always counts;
+  # a cancelled one never does (sending it again is meant). Otherwise `send`
+  # runs and is recorded.
+  defp app_send(state, kind, content, %{id: id} = meta, send) when is_binary(id) do
+    now = System.monotonic_time(:millisecond)
+    held = MapSet.new(state.held, & &1.id)
+    recent = Enum.filter(state.recent_sends, &(now - &1.at <= dedupe_ms() or MapSet.member?(held, &1.id)))
+    csid = meta[:client_send_id]
+
+    case Enum.find(recent, &(&1.kind == kind and if(csid, do: &1.csid == csid, else: &1.text == content))) do
+      %{id: dup} ->
+        Logger.warning("[held] duplicate send suppressed session=#{state.session_id} id=#{dup}")
+        reply = case Enum.find(state.held, &(&1.id == dup)) do
+          nil -> :delivered
+          item -> {:held, held_item(item)}
+        end
+
+        {:reply, {:duplicate, dup, reply}, %{state | recent_sends: recent}}
+
+      nil ->
+        {reply, state} = send.(state)
+        entry = %{id: id, text: content, csid: csid, kind: kind, at: now}
+        {:reply, reply, %{state | recent_sends: [entry | recent]}}
+    end
+  end
+
+  # Not an app's send (no message id): nothing to recognise it by.
+  defp app_send(state, _kind, _content, _meta, send) do
+    {reply, state} = send.(state)
+    {:reply, reply, state}
+  end
+
+  defp dedupe_ms, do: Application.get_env(:claudiverse_server, :send_dedupe_ms, 120_000)
+
+  # The first `n` held messages go out, in order, as force sends with their ids.
+  defp deliver_held(state, n) when n <= 0, do: state
+
+  defp deliver_held(state, n) do
+    {out, rest} = Enum.split(state.held, n)
+
+    for item <- out do
+      deliver_prompt(state, item.text, %{id: item.id, interrupt: false})
+      HeldMessages.mark(item.id, "delivered")
+    end
+
+    Logger.info("[held] session=#{state.session_id}: delivered #{Enum.map_join(out, ", ", & &1.id)}")
+    announce_held(%{state | held: rest})
+  end
+
+  # The seat went idle: what is held goes out now, not at its deadline.
+  defp release_held(%{idle: true, held: [_ | _]} = state),
+    do: state |> deliver_held(length(state.held)) |> Map.merge(%{idle: false, readiness_known: true})
+
+  defp release_held(state), do: state
+
+  defp settled(id) do
+    case Repo.get_by(HeldMessages, message_id: id) do
+      %{status: "delivered"} -> :too_late
+      %{status: "cancelled"} -> :cancelled
+      _ -> :unknown
+    end
+  end
+
   # A prompt goes to the seat's MCP channel, else its inbox hook, else its
   # sidecar (003). A seat that never opened a channel or polled an inbox —
   # every patched fleet seat — takes the sidecar path exactly as before.
-  defp deliver_prompt(state, content) do
+  #
+  # An app's send carries `meta` (its message id, and whether to interrupt):
+  # only an inbox seat (the mod) can act on it, so only its item carries it,
+  # as %{"text", "id", "interrupt"}; the channel and the sidecar get the text.
+  defp deliver_prompt(state, content, meta) do
     with :no_link <- deliver_link(state, :channel, SeatLinks.prompt(content)),
-         :not_inbox <- deliver_inbox(state, content) do
+         :not_inbox <- deliver_inbox(state, inbox_item(content, meta)) do
       forward_to_sidecar(state, "remote_input", %{"content" => content})
     end
+  end
+
+  defp inbox_item(content, meta) when meta == %{}, do: content
+
+  defp inbox_item(content, meta) do
+    %{"text" => content}
+    |> then(&if(is_binary(meta[:id]), do: Map.put(&1, "id", meta[:id]), else: &1))
+    |> then(&if(meta[:interrupt] == true, do: Map.put(&1, "interrupt", true), else: &1))
   end
 
   # 🔴 AN INBOX MARK MUST NOT OUTLIVE ITS POLLER. One poll made a title an inbox
@@ -1072,7 +1307,7 @@ defmodule ClaudiverseServer.Sessions.Room do
         if stale_inbox?(state, owner, title) do
           Logger.info("[inbox] session=#{state.session_id} #{title}: no poll for #{inbox_stale_ms()} ms; back to the sidecar")
           for earlier <- ClaudiverseServer.SeatInbox.forget(owner, title),
-              do: forward_to_sidecar(state, "remote_input", %{"content" => earlier})
+              do: forward_to_sidecar(state, "remote_input", %{"content" => ClaudiverseServer.SeatInbox.text(earlier)})
 
           :not_inbox
         else

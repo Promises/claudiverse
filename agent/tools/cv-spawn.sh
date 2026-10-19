@@ -72,11 +72,27 @@
 #                  launch, so the token is never on a command line. For slots
 #                  that share one config dir: a rejected refresh blanks the
 #                  shared login for all of them (measured 2026-10-06, M1 pilot).
+#   --runtime R    claude (default) | pi. A pi seat is pi (Earendil Works) with
+#                  mods/claudiverse-pi-seat, on a local model: the panic seat
+#                  for when no Anthropic account is left. It takes --title,
+#                  --model, --prompt/--prompt-file, --fleet, --origin, --host,
+#                  --token, --url, --write, --bin (the pi binary; default
+#                  $CLAUDIVERSE_PI_BIN, else ~/.local/bin/pi); the Claude-only
+#                  options are refused. macOS only (sandbox-exec). The router
+#                  model that switches thinking on and off per run comes from
+#                  $CLAUDIVERSE_PI_ROUTER_URL / _MODEL, passed through if set.
+#   --write DIR    pi only: a folder the seat may write; repeatable, or a
+#                  colon-separated list (default: working_dir). It reads
+#                  everything; writes anywhere else fail ("Operation not
+#                  permitted"), from its own tools and from bash alike
+#                  (cv-pi-sandbox.sh).
 #
 # Defaults from the environment, for a caller that cannot pass flags (a
 # cv-runner slot, whose launcher exports them; the runner's env reaches this
 # script): CV_SPAWN_ORIGIN, CV_SPAWN_POOLED=1, CV_SPAWN_CONFIG_DIR,
-# CV_SPAWN_OAUTH_TOKEN_FILE, CV_SPAWN_POOL_ONLY=1. Flags win.
+# CV_SPAWN_OAUTH_TOKEN_FILE, CV_SPAWN_POOL_ONLY=1, CV_SPAWN_RUNTIME,
+# CV_SPAWN_PI_MAX (pi seats one machine may run at once; default 1, as the
+# model host holds one big model). Flags win.
 #
 # Notes:
 #  - 'auto' mode is the recommended default for unattended spawns: it runs the
@@ -116,10 +132,12 @@ PROFILE=""
 REVISION=""
 HOSTNAME_ARG=""
 DEBUG=""
-POOLED="${CV_SPAWN_POOLED:-}"
-POOL_ONLY="${CV_SPAWN_POOL_ONLY:-}"
-CONFIG_DIR="${CV_SPAWN_CONFIG_DIR:-}"
-OAUTH_FILE="${CV_SPAWN_OAUTH_TOKEN_FILE:-}"
+# Set by their flags here; the CV_SPAWN_* defaults are applied once the runtime
+# is known, to a Claude seat only (they describe a machine's Claude login).
+POOLED=""
+POOL_ONLY=""
+CONFIG_DIR=""
+OAUTH_FILE=""
 MCPS=()
 # A restart (the host agent's restart_seat) passes on what the old claude was
 # started with: options this script does not model, verbatim (--claude-arg,
@@ -127,6 +145,9 @@ MCPS=()
 # values taken from this script's own environment, never a command line.
 CLAUDE_ARGS=()
 CARRY_ENV=()
+RUNTIME="${CV_SPAWN_RUNTIME:-claude}"
+BIN_ARG=""
+WRITES=()
 
 if [ $# -lt 1 ]; then
   echo "usage: cv-spawn.sh <working_dir> [--title T] [--mcp CFG] [--mode MODE] [--prompt ... | --prompt-file F] [--token TOK] [--url URL] [--bin PATH]" >&2
@@ -156,7 +177,9 @@ while [ $# -gt 0 ]; do
     --oauth-token-file) OAUTH_FILE="$2"; shift 2;;
     --token)  TOKEN="$2"; shift 2;;
     --url)    URL="$2"; shift 2;;
-    --bin)    CLAUDE_BIN="$2"; shift 2;;
+    --bin)    BIN_ARG="$2"; shift 2;;
+    --runtime) RUNTIME="$2"; shift 2;;
+    --write)  IFS=: read -r -a _w <<< "$2"; WRITES+=("${_w[@]}"); shift 2;;
     --claude-arg) CLAUDE_ARGS+=("$2"); shift 2;;
     --carry-env)
       printf '%s' "$2" | grep -Eq '^[A-Z_][A-Z0-9_]*$' || { echo "cv-spawn: --carry-env needs a variable name, got: $2" >&2; exit 2; }
@@ -169,8 +192,50 @@ done
 WORKDIR_ABS="$(cd "$WORKDIR" 2>/dev/null && pwd)" || { echo "cv-spawn: no such dir: $WORKDIR" >&2; exit 1; }
 TITLE="${TITLE:-$(basename "$WORKDIR_ABS")}"
 
-# Validate binary.
-[ -x "$CLAUDE_BIN" ] || { echo "cv-spawn: claude binary not executable: $CLAUDE_BIN" >&2; exit 1; }
+# Validate the runtime and its binary.
+case "$RUNTIME" in
+  claude)
+    [ -z "$BIN_ARG" ] || CLAUDE_BIN="$BIN_ARG"
+    [ -x "$CLAUDE_BIN" ] || { echo "cv-spawn: claude binary not executable: $CLAUDE_BIN" >&2; exit 1; }
+    [ "${#WRITES[@]}" -eq 0 ] || { echo "cv-spawn: --write is for --runtime pi (a Claude seat's limits are its permission mode)" >&2; exit 2; }
+    POOLED="${POOLED:-${CV_SPAWN_POOLED:-}}"
+    POOL_ONLY="${POOL_ONLY:-${CV_SPAWN_POOL_ONLY:-}}"
+    CONFIG_DIR="${CONFIG_DIR:-${CV_SPAWN_CONFIG_DIR:-}}"
+    OAUTH_FILE="${OAUTH_FILE:-${CV_SPAWN_OAUTH_TOKEN_FILE:-}}"
+    ;;
+  pi)
+    PI_BIN="${BIN_ARG:-${CLAUDIVERSE_PI_BIN:-$HOME/.local/bin/pi}}"
+    [ -x "$PI_BIN" ] || { echo "cv-spawn: pi binary not executable: $PI_BIN" >&2; exit 1; }
+    command -v sandbox-exec >/dev/null || { echo "cv-spawn: --runtime pi needs macOS sandbox-exec to limit its writes; not starting it unconfined" >&2; exit 1; }
+    # Each Claude-only option, refused by name rather than ignored: a caller
+    # that asked for one would otherwise get a seat without it and not know.
+    pi_refuse=()
+    [ -z "$POOLED$POOL_ONLY" ] || pi_refuse+=(--pooled/--pool-only)
+    [ -z "$CONFIG_DIR" ] || pi_refuse+=(--config-dir)
+    [ -z "$OAUTH_FILE" ] || pi_refuse+=(--oauth-token-file)
+    [ -z "$RESUME" ] || pi_refuse+=(--resume)
+    [ -z "$EFFORT" ] || pi_refuse+=(--effort)
+    [ -z "$PROFILE$REVISION" ] || pi_refuse+=(--profile/--revision)
+    [ "${#MCPS[@]}" -eq 0 ] || pi_refuse+=(--mcp)
+    [ "${#CLAUDE_ARGS[@]}" -eq 0 ] || pi_refuse+=(--claude-arg)
+    [ "${#CARRY_ENV[@]}" -eq 0 ] || pi_refuse+=(--carry-env)
+    [ "$MODE" = auto ] || pi_refuse+=(--mode)
+    [ "${#pi_refuse[@]}" -eq 0 ] || { echo "cv-spawn: --runtime pi does not take: ${pi_refuse[*]}" >&2; exit 2; }
+    [ "${#WRITES[@]}" -gt 0 ] || WRITES=("$WORKDIR_ABS")
+    # One machine runs at most CV_SPAWN_PI_MAX pi seats (default 1): the model
+    # host holds one big model (measured on the M1, 64 GB: the 27B q8 takes
+    # 35.6 GB). Refused, never made room for: a runner's task must not close a
+    # seat someone is using. Counted by process name: pi renames its process
+    # "pi", hiding its arguments (so `pgrep -f` on the extension path matched
+    # nothing beside a running seat, measured 2026-10-18), and every pi process,
+    # a seat or not, uses the model host.
+    pi_max="${CV_SPAWN_PI_MAX:-1}"
+    [[ "$pi_max" =~ ^[0-9]+$ ]] || { echo "cv-spawn: CV_SPAWN_PI_MAX must be a number, got: $pi_max" >&2; exit 2; }
+    pi_running=$({ pgrep -x pi || true; } | wc -l | tr -d ' ')
+    [ "$pi_running" -lt "$pi_max" ] || { echo "cv-spawn: $pi_running pi seat(s) already run on this machine (CV_SPAWN_PI_MAX=$pi_max); not starting $TITLE" >&2; exit 1; }
+    ;;
+  *) echo "cv-spawn: --runtime must be claude or pi, got: $RUNTIME" >&2; exit 2;;
+esac
 
 # Token: env/flag, else extract CLAUDIVERSE_TOKEN from the first --mcp config.
 if [ -z "$TOKEN" ] && [ "${#MCPS[@]}" -gt 0 ] && command -v jq >/dev/null 2>&1; then
@@ -206,10 +271,15 @@ fi
 # workers sat 35 min at "trust this folder?" (2.1.296 ignores
 # CLAUDIVERSE_SKIP_TRUST). cv-trust.mjs trusts the folder as Claude Code's own
 # dialog would and marks first-run setup done, in the config this seat reads.
+# (A pi seat starts with --no-approve instead: pi asks about a folder only when
+# it carries project-local pi resources (.pi/settings.json, extensions), and
+# an unattended seat ignores those rather than run a folder's own extension.)
 CV_SPAWN_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-command -v node >/dev/null || { echo "cv-spawn: node is needed to trust $WORKDIR_ABS before the launch" >&2; exit 1; }
-CLAUDE_CONFIG_DIR="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-}}" node "$CV_SPAWN_HERE/cv-trust.mjs" "$WORKDIR_ABS" \
-  || { echo "cv-spawn: not starting ${TITLE:-the seat}: it would wait at Claude Code's trust or first-run dialog" >&2; exit 1; }
+if [ "$RUNTIME" = claude ]; then
+  command -v node >/dev/null || { echo "cv-spawn: node is needed to trust $WORKDIR_ABS before the launch" >&2; exit 1; }
+  CLAUDE_CONFIG_DIR="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-}}" node "$CV_SPAWN_HERE/cv-trust.mjs" "$WORKDIR_ABS" \
+    || { echo "cv-spawn: not starting ${TITLE:-the seat}: it would wait at Claude Code's trust or first-run dialog" >&2; exit 1; }
+fi
 [ -z "$OAUTH_FILE" ] || [ -s "$OAUTH_FILE" ] || { echo "cv-spawn: --oauth-token-file is missing or empty: $OAUTH_FILE" >&2; exit 2; }
 [ -z "$POOLED" ] || [ "$POOLED" = 1 ] || { echo "cv-spawn: CV_SPAWN_POOLED must be 1 or unset" >&2; exit 2; }
 [ -z "$POOL_ONLY" ] || [ "$POOL_ONLY" = 1 ] || { echo "cv-spawn: CV_SPAWN_POOL_ONLY must be 1 or unset" >&2; exit 2; }
@@ -239,39 +309,65 @@ for n in ${CARRY_ENV[@]+"${CARRY_ENV[@]}"}; do SECRETS+="export $n=$(printf %q "
 
 # Build the command (quoted so paths/prompts with spaces survive). It runs in a
 # subshell that has sourced the env file (see LAUNCH below).
-CMD="CLAUDIVERSE_TITLE=$(printf %q "$TITLE") \
-CLAUDIVERSE_ORIGIN=$(printf %q "$ORIGIN") \
+if [ "$RUNTIME" = pi ]; then
+  # The writes it may make, as a Seatbelt profile in a folder only this user
+  # can open; the pane removes it once pi exits.
+  SBX_DIR="${TMPDIR:-/tmp}/cv-sbx"
+  mkdir -p -m 700 "$SBX_DIR" && chmod 700 "$SBX_DIR" || { echo "cv-spawn: cannot create $SBX_DIR" >&2; exit 1; }
+  SBX_FILE="$(umask 077 && mktemp "$SBX_DIR/cv-sbx-XXXXXX")" || { echo "cv-spawn: cannot create a sandbox profile" >&2; exit 1; }
+  "$CV_SPAWN_HERE/cv-pi-sandbox.sh" "${WRITES[@]}" > "$SBX_FILE" || { rm -f "$SBX_FILE"; exit 1; }
+  # The title is CLAUDIVERSE_PI_TITLE and the origin CLAUDIVERSE_PI_ORIGIN: a
+  # pi started from a Claude seat's shell inherits that seat's
+  # CLAUDIVERSE_TITLE/_ORIGIN, and once registered under the parent's title
+  # and knocked it off the server (2026-10-18). Thinking is "off" as the base
+  # level; the extension's router turns it off per run for real
+  # (reasoning_effort "none"), as pi's own "off" does nothing on Qwen 3.x.
+  CMD="CLAUDIVERSE_PI_TITLE=$(printf %q "$TITLE") \
+CLAUDIVERSE_PI_ORIGIN=$(printf %q "$ORIGIN") \
+CLAUDIVERSE_TMUX=$(printf %q "$TITLE") \
 ${FLEET:+CLAUDIVERSE_FLEET=$(printf %q "$FLEET") }\
-${PROFILE:+CLAUDIVERSE_PROFILE=$PROFILE CLAUDIVERSE_TMUX=$(printf %q "$TITLE") }\
-${REVISION:+CLAUDIVERSE_PROFILE_REVISION=$REVISION }\
 ${HOSTNAME_ARG:+CLAUDIVERSE_HOST=$(printf %q "$HOSTNAME_ARG") }\
-${DEBUG:+CLAUDIVERSE_DEBUG=1 }\
-${POOL_ENV}\
-${CONFIG_DIR:+CLAUDE_CONFIG_DIR=$(printf %q "$CONFIG_DIR") DISABLE_AUTOUPDATER=1 }\
-${OAUTH_FILE:+CLAUDE_CODE_OAUTH_TOKEN=\"\$(cat $(printf %q "$OAUTH_FILE"))\" }\
-${POOL_ONLY:+CLAUDE_CODE_OAUTH_TOKEN=cv-pool }\
-CLAUDIVERSE_SKIP_TRUST=1 \
+${CLAUDIVERSE_PI_ROUTER_URL:+CLAUDIVERSE_PI_ROUTER_URL=$(printf %q "$CLAUDIVERSE_PI_ROUTER_URL") }\
+${CLAUDIVERSE_PI_ROUTER_MODEL:+CLAUDIVERSE_PI_ROUTER_MODEL=$(printf %q "$CLAUDIVERSE_PI_ROUTER_MODEL") }\
 CLAUDIVERSE_URL=$(printf %q "$URL") \
-exec $(printf %q "$CLAUDE_BIN")"
-for cfg in ${MCPS[@]+"${MCPS[@]}"}; do
-  CMD="$CMD --mcp-config $(printf %q "$cfg")"
-done
-CMD="$CMD --permission-mode $(printf %q "$MODE")"
-# Claude Code's own name for the session (its /resume picker, terminal title,
-# Remote Control) is the seat's title too; without --name it derives one from
-# the folder ("standalone-carol-49" for the seat standalone-carol). A binary
-# without the flag is launched as before.
-"$CLAUDE_BIN" --help 2>/dev/null | grep -q -- '--name <name>' && CMD="$CMD --name $(printf %q "$TITLE")"
-# --model is APPENDED ONLY IF ASKED FOR. An empty MODEL must not emit `--model ""`,
-# which the binary would read as an explicit empty model rather than as "unset".
-[ -n "$MODEL" ] && CMD="$CMD --model $(printf %q "$MODEL")"
-[ -n "$EFFORT" ] && CMD="$CMD --effort $(printf %q "$EFFORT")"
-for a in ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}; do CMD="$CMD $(printf %q "$a")"; done
-# A session uuid only: it reaches the shell line, so nothing else is let through.
-if [ -n "$RESUME" ]; then
-  printf '%s' "$RESUME" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' \
-    || { echo "cv-spawn: --resume needs a session uuid, got: $RESUME" >&2; exit 2; }
-  CMD="$CMD --resume $(printf %q "$RESUME")"
+exec sandbox-exec -f $(printf %q "$SBX_FILE") $(printf %q "$PI_BIN") --no-approve --thinking off \
+-e $(printf %q "$CV_SPAWN_HERE/../mods/claudiverse-pi-seat/index.ts") --name $(printf %q "$TITLE")"
+  [ -n "$MODEL" ] && CMD="$CMD --model $(printf %q "$MODEL")"
+else
+  CMD="CLAUDIVERSE_TITLE=$(printf %q "$TITLE") \
+  CLAUDIVERSE_ORIGIN=$(printf %q "$ORIGIN") \
+  ${FLEET:+CLAUDIVERSE_FLEET=$(printf %q "$FLEET") }\
+  ${PROFILE:+CLAUDIVERSE_PROFILE=$PROFILE CLAUDIVERSE_TMUX=$(printf %q "$TITLE") }\
+  ${REVISION:+CLAUDIVERSE_PROFILE_REVISION=$REVISION }\
+  ${HOSTNAME_ARG:+CLAUDIVERSE_HOST=$(printf %q "$HOSTNAME_ARG") }\
+  ${DEBUG:+CLAUDIVERSE_DEBUG=1 }\
+  ${POOL_ENV}\
+  ${CONFIG_DIR:+CLAUDE_CONFIG_DIR=$(printf %q "$CONFIG_DIR") DISABLE_AUTOUPDATER=1 }\
+  ${OAUTH_FILE:+CLAUDE_CODE_OAUTH_TOKEN=\"\$(cat $(printf %q "$OAUTH_FILE"))\" }\
+  ${POOL_ONLY:+CLAUDE_CODE_OAUTH_TOKEN=cv-pool }\
+  CLAUDIVERSE_SKIP_TRUST=1 \
+  CLAUDIVERSE_URL=$(printf %q "$URL") \
+  exec $(printf %q "$CLAUDE_BIN")"
+  for cfg in ${MCPS[@]+"${MCPS[@]}"}; do
+    CMD="$CMD --mcp-config $(printf %q "$cfg")"
+  done
+  CMD="$CMD --permission-mode $(printf %q "$MODE")"
+  # Claude Code's own name for the session (its /resume picker, terminal title,
+  # Remote Control) is the seat's title too; without --name it derives one from
+  # the folder ("standalone-carol-49" for the seat standalone-carol). A binary
+  # without the flag is launched as before.
+  "$CLAUDE_BIN" --help 2>/dev/null | grep -q -- '--name <name>' && CMD="$CMD --name $(printf %q "$TITLE")"
+  # --model is APPENDED ONLY IF ASKED FOR. An empty MODEL must not emit `--model ""`,
+  # which the binary would read as an explicit empty model rather than as "unset".
+  [ -n "$MODEL" ] && CMD="$CMD --model $(printf %q "$MODEL")"
+  [ -n "$EFFORT" ] && CMD="$CMD --effort $(printf %q "$EFFORT")"
+  for a in ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}; do CMD="$CMD $(printf %q "$a")"; done
+  # A session uuid only: it reaches the shell line, so nothing else is let through.
+  if [ -n "$RESUME" ]; then
+    printf '%s' "$RESUME" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' \
+      || { echo "cv-spawn: --resume needs a session uuid, got: $RESUME" >&2; exit 2; }
+    CMD="$CMD --resume $(printf %q "$RESUME")"
+  fi
 fi
 
 # THE PROMPT GOES VIA A FILE, NEVER INLINE ON THE COMMAND LINE.
@@ -324,8 +420,13 @@ if [ -n "$PROMPT" ] || [ -n "$PROMPT_FROM" ]; then
   # --add-dir takes several folders and would swallow the prompt after it as
   # one more (measured: the seat started with no prompt), so it goes in front
   # of an option that ends its list.
-  CMD="${CMD/ --permission-mode / --add-dir $(printf %q "$PROMPT_DIR") --permission-mode }"
-  CMD="$CMD $(printf %q "Your instructions are in @$PROMPT_FILE - read all of it and follow it.")"
+  if [ "$RUNTIME" = pi ]; then
+    # pi takes @files before its message and attaches them; it reads anywhere.
+    CMD="$CMD $(printf %q "@$PROMPT_FILE") $(printf %q "Your instructions are in the attached file - read all of it and follow it.")"
+  else
+    CMD="${CMD/ --permission-mode / --add-dir $(printf %q "$PROMPT_DIR") --permission-mode }"
+    CMD="$CMD $(printf %q "Your instructions are in @$PROMPT_FILE - read all of it and follow it.")"
+  fi
 fi
 
 # Spawn detached, sized for a sane Ink REPL.
@@ -367,8 +468,12 @@ ENV_DIR="${TMPDIR:-/tmp}/cv-env"
 mkdir -p -m 700 "$ENV_DIR" && chmod 700 "$ENV_DIR" || { echo "cv-spawn: cannot create $ENV_DIR" >&2; tmux kill-session -t "$TITLE" 2>/dev/null; exit 1; }
 ENV_FILE="$(umask 077 && mktemp "$ENV_DIR/cv-env-XXXXXX")" || { echo "cv-spawn: cannot create an env file in $ENV_DIR" >&2; tmux kill-session -t "$TITLE" 2>/dev/null; exit 1; }
 printf '%s' "$SECRETS" > "$ENV_FILE"
+# A pi seat's own log lines (its extension writes to stderr, which would land
+# in the TUI) go to its log file.
+[ "$RUNTIME" != pi ] || CMD="$CMD 2>>\"\$HOME/Library/Logs/claudiverse-pi-seat.log\""
 LAUNCH="cd $(printf %q "$WORKDIR_ABS") && ( . $(printf %q "$ENV_FILE") && rm -f $(printf %q "$ENV_FILE") && $CMD )"
 [ -z "$PROMPT_FILE" ] || LAUNCH="$LAUNCH; rm -f $(printf %q "$PROMPT_FILE")"
+[ -z "${SBX_FILE:-}" ] || LAUNCH="$LAUNCH; rm -f $(printf %q "$SBX_FILE")"
 
 tmux send-keys -t "$TITLE" "$LAUNCH" Enter
 
@@ -395,5 +500,9 @@ fi
 
 echo "cv-spawn: spawned '$TITLE'"
 echo "  dir:    $WORKDIR_ABS"
-echo "  mode:   $MODE"
+if [ "$RUNTIME" = pi ]; then
+  echo "  runtime: pi; writes only: ${WRITES[*]}"
+else
+  echo "  mode:   $MODE"
+fi
 echo "  verify: cv_status $TITLE   |   attach: tmux attach -t $TITLE   |   kill: tmux kill-session -t $TITLE"

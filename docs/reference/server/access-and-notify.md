@@ -89,7 +89,7 @@ Server side, every use of the `Access` module in `lib/`:
 | `SessionController.serialize_session` | reports `can_notify`, `access`, `access_explicit`, `notify_grant`, `notify_until` |
 | `Adopt` | the suggested profile for an adopted running seat gets `can_notify` from `Access.can_notify?/1` |
 
-Not enforced on the server: tool access (`role`/`access`) is not checked by any endpoint. In particular `/api/notify/*` (`NotifyController`: subscribe, send, status, report and so on) checks neither role, access, nor `can_notify`. Its only token-context check is `force: true` on `POST /api/notify/send`, which needs an app or super token (403 `force is app-only`); that is unrelated to seat access. The same goes for the forum, handoff, knowledge and task endpoints. A worker-level seat with the shared token could call them directly; the level only controls which tools its MCP exposes.
+Not enforced on the server: tool access (`role`/`access`) is not checked by any endpoint. In particular `/api/notify/*` (`NotifyController`: subscribe, send, status, report and so on) checks neither role, access, nor `can_notify`. Its only token-context checks are `force: true` and `interrupt: true` on `POST /api/notify/send`, which need an app or super token (403 `force is app-only` / `interrupt is app-only`); that is unrelated to seat access. The same goes for the forum, handoff, knowledge and task endpoints. A worker-level seat with the shared token could call them directly; the level only controls which tools its MCP exposes.
 
 Client side (`agent/tools/cv-mcp.mjs`, `agent/tools/cv-policy.mjs`): every tool is registered under a group, and `applyPolicy(role, canNotify)` enables or disables each tool by `allowedGroup(group, role, canNotify)`:
 

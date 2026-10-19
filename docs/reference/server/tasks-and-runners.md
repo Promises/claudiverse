@@ -333,7 +333,15 @@ curl -X POST https://claudiverse.example/api/tasks/health \
 
 Response: `{"ok": true}`. Failures: 400 `{"error": "<message>"}` for any validation failure, for example `slot must be 1-64 of A-Z a-z 0-9 . _ -`. Unknown fields are ignored. `since` is not interpreted; the runner sets it to when the slot last changed state.
 
-`GET /api/fleets` returns the caller's fleets, sorted by name. A fleet appears if it has a runner slot, a running seat, a profile that declares it, or it is paused. Each has `paused`: a bulk restart of idle seats leaves a paused fleet out by default. `PATCH /api/fleets/:fleet {"paused": true|false}` sets it (app or super token; 400 for a bad name or a non-boolean).
+`GET /api/fleets` returns the caller's fleets, sorted by name. A fleet appears if it has a runner slot, a running seat, a profile that declares it, it is paused, or it has an auto-restart override. Each has:
+
+- `paused`: a bulk restart of idle seats leaves a paused fleet out by default, and an auto-restart always;
+- `auto_restart`: the fleet's override of the user's auto-restart setting, `{"enabled", "min_idle_s"}` with either null (the user's value), or null for no override;
+- `auto_restart_effective`: what applies to the fleet's seats, `{"enabled", "min_idle_s"}` (see [profiles-and-hosts.md](profiles-and-hosts.md#auto-restart-of-outdated-idle-seats)).
+
+`PATCH /api/fleets/:fleet` takes `paused` (true or false) and/or `auto_restart` (an override as above, or null to clear it), and answers 200 with the fleet's `{fleet, paused, auto_restart, auto_restart_effective}`. App or super token only (403 `changing a fleet is app-only`). 400 for a bad name, a body with neither field, a non-boolean `paused`, or a bad override (`min_idle_s` a whole number from 60 to 86400); a bad request changes nothing.
+
+`GET /api/settings` returns the user's own setting, `{"auto_restart": {"enabled": false, "min_idle_s": 300}}` (those values until it is set). `PUT /api/settings {"auto_restart": {"enabled"?, "min_idle_s"?}}` changes the fields given and answers with the result; app or super token only (403 `changing settings is app-only`), 400 for a bad value.
 
 ```json
 {

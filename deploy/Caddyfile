@@ -1,0 +1,27 @@
+# The blue/green proxy (deploy/README.md). It owns the server's public port
+# and sends every request to whichever copy holds the lease: the one answering
+# 200 on /api/health/active. The other answers 503 and gets nothing.
+{
+	admin off
+	auto_https off
+}
+
+:{$PORT} {
+	reverse_proxy server-blue:{$PORT} server-green:{$PORT} {
+		# The first copy that passes its check: there is only ever one.
+		lb_policy first
+		health_uri /api/health/active
+		health_interval 1s
+		health_timeout 2s
+		health_passes 1
+		health_fails 2
+		# During a switch both can fail a check for a moment (the old copy
+		# answers 503 at once, the new one may not be checked yet). A request
+		# then waits for one to come back instead of failing.
+		lb_try_duration 20s
+		lb_try_interval 250ms
+		# Streams (the account-pool proxy's SSE, long-polls) pass through as
+		# they are written.
+		flush_interval -1
+	}
+}

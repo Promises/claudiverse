@@ -86,6 +86,40 @@ const TERMINAL = new Set(['completed', 'failed', 'killed'])
 // takes it off. Sent as {type: "background_tasks"} when it changes.
 const background = new Map<string, Record<string, unknown>>()
 let backgroundSent = ''
+// Tasks whose completion notice main has had: off the list at once, and kept
+// off if a later Stop still counts them (the engine's list can lag the notice).
+const finishedTasks = new Set<string>()
+// The prompts this mod has put in Claude's queue, oldest first, as the apps'
+// Outbox shows them: {type: "prompt_queue"}, the whole list each time. One
+// leaves when a main turn starts with its text (turn.start carries it;
+// $.prompt.submit may resolve already when the prompt is queued). Reported only
+// to a server that answers the inbox in JSON (format=json): an older server
+// would keep an unknown row in the seat's history.
+type Queued = { id: string; text: string; queued_at: string; state: 'queued' | 'interrupting' }
+let promptQueue: Queued[] = []
+let queueSent = '[]'
+let queueAware = false
+let localPromptId = 0
+// "Send now": prompts waiting for main's aborted turn to end before they are
+// submitted. Submitted anyway after ABORT_WAIT_MS (an abort that never ends a
+// turn leaves them queued behind it, as a plain Send).
+let afterAbort: Queued[] = []
+// The status line while the seat is online: its title, how many app sends
+// wait in Claude's queue, and a note while a question waits for an answer.
+// (Not a prompt-box virtualText: that is not drawn in an empty box, which an
+// idle seat's box is.)
+let statusNote = ''
+function onlineStatus($: any, note = statusNote) {
+  statusNote = note
+  if (!cfg) return
+  const waiting = promptQueue.length + afterAbort.length
+  const queued = waiting ? ` · ${waiting} queued from the app` : ''
+  $.ui.status(`claudiverse · ${cfg.title}${queued}${statusNote ? ` · ${statusNote}` : ''}`)
+}
+const ABORT_WAIT_MS = 15_000
+// A queued prompt still listed this long after main went idle never started
+// (a hook dropped or rewrote it): taken off.
+const QUEUE_STALE_MS = 10_000
 
 const enc = encodeURIComponent
 const clean = (v: string | undefined) => (v || '').trim() || undefined
@@ -146,10 +180,30 @@ function sendBackground($: any) {
 
 const nowIso = async ($: any) => new Date(await $.clock.now()).toISOString()
 
+// This mod's version, from its own plugin.json: reported in client_version
+// ("[claudiverse-mod 0.12.1]") so the server can tell a seat on an older mod
+// and restart it. Undefined when unreadable: "[claudiverse-mod]" as before.
+async function modVersion($: any): Promise<string | undefined> {
+  try {
+    const v = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))?.version
+    return typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v) ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// A background task's completion notice (a task-notification prompt): its id
+// and status, from the notice's <task-id> and <status>.
+function taskNotice(text: string): { id: string; status: string } | null {
+  const id = text.match(/<task-id>([^<]+)<\/task-id>/)?.[1]?.trim()
+  const status = text.match(/<status>([^<]+)<\/status>/)?.[1]?.trim()
+  return id && status ? { id, status } : null
+}
+
 // One inbox long-poll at a time; each answer schedules the next.
 function poll($: any, gen: number, event?: string) {
   if (gen !== pollGen || !cfg) return
-  const q = `wait=${POLL_WAIT_S}` + (event ? `&event=${enc(event)}` : '') +
+  const q = `wait=${POLL_WAIT_S}&format=json` + (event ? `&event=${enc(event)}` : '') +
     (cfg.host ? `&host=${enc(cfg.host)}` : '') + (cfg.fleet ? `&fleet=${enc(cfg.fleet)}` : '') +
     (cfg.origin ? `&origin=${enc(cfg.origin)}` : '')
 
@@ -157,7 +211,7 @@ function poll($: any, gen: number, event?: string) {
     .then(async (r: { status: number; text: string }) => {
       if (gen !== pollGen) return
       if (r.status === 200 && r.text.trim()) {
-        deliver($, r.text)
+        for (const p of inboxPrompts(r)) deliver($, p.text, p)
       } else if (r.status === 205) {
         // The app's Interrupt. A failure here was silent, and an interrupt that
         // did nothing could not be told from one never sent (MEASURED
@@ -179,7 +233,7 @@ function poll($: any, gen: number, event?: string) {
         // MEASURED 2026-10-11: a deploy cut lorem-w2-t2086's stream, its turn died,
         // and its row read busy for 30 min, so every cv_send bounced.
         pollFailures = 0
-        $.ui.status(`claudiverse · ${cfg!.title}`)
+        onlineStatus($)
         await registerSeat($)
         idleAgain($)
       }
@@ -206,7 +260,111 @@ function idleAgain($: any) {
 // refuses it up front, so its sender is told).
 const INBOX_COMMANDS = new Set(['compact'])
 
-function deliver($: any, text: string) {
+// The prompts of an inbox answer: JSON {prompts: [{text, id?, interrupt?}]}
+// from a server that knows format=json, else the text itself (one prompt).
+function inboxPrompts(r: { text: string; headers?: Record<string, string> }): { text: string; id?: string; interrupt?: boolean }[] {
+  const type = Object.entries(r.headers ?? {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? ''
+  if (!type.includes('application/json')) return [{ text: r.text }]
+  queueAware = true
+  try {
+    const list = JSON.parse(r.text)?.prompts
+    return Array.isArray(list)
+      ? list.filter((p: any) => typeof p?.text === 'string' && p.text.trim())
+          .map((p: any) => ({ text: p.text, id: typeof p.id === 'string' ? p.id : undefined, interrupt: p.interrupt === true }))
+      : []
+  } catch {
+    return []
+  }
+}
+
+function sendQueue($: any) {
+  if (pollFailures < 2) onlineStatus($)
+  const queue = promptQueue.map((p) => ({ id: p.id, text: p.text, queued_at: p.queued_at, state: p.state }))
+  const sig = JSON.stringify(queue)
+  if (!queueAware || row == null || sig === queueSent) return
+  queueSent = sig
+  pending.push({ type: 'prompt_queue', queue })
+  flush($)
+}
+
+// A prompt this mod queued has entered the conversation: as a turn of its own
+// (turn.start's text), merged with others into one turn, or delivered into the
+// running turn as a user row of main's (measured 2026-10-15: two app sends
+// arrived mid-turn, after a tool result, with no turn.start). Each queued
+// entry whose text is in it leaves the queue. Claude takes its queue in order.
+function promptsEntered($: any, text: string) {
+  const t = text.trim()
+  if (!t) return
+  const entered = promptQueue.filter((p) => p.state === 'queued' && (p.text.trim() === t || t.includes(p.text.trim())))
+  if (!entered.length) return
+  const gone = new Set(entered.map((p) => p.id))
+  promptQueue = promptQueue.filter((p) => !gone.has(p.id))
+  sendQueue($)
+}
+
+// The text of a stored user row: a string, or its text blocks joined.
+function userText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter((b: any) => b?.type === 'text' && typeof b.text === 'string').map((b: any) => b.text).join('\n')
+}
+
+function unqueue($: any, id: string) {
+  const before = promptQueue.length
+  promptQueue = promptQueue.filter((p) => p.id !== id)
+  if (promptQueue.length !== before) sendQueue($)
+}
+
+// Submit a prompt; while main's turn runs it waits in Claude's queue, and is
+// listed there until a main turn starts with its text.
+function submitPrompt($: any, item: Queued) {
+  if (turnId && !promptQueue.some((p) => p.id === item.id)) promptQueue.push(item)
+  item.state = 'queued'
+  sendQueue($)
+  // Not awaited. A prompt delivered mid-turn is queued, and its submit
+  // resolves only once it entered (measured on 2.1.291: when that queued turn
+  // STARTS): awaiting it stopped the inbox for the rest of the running turn,
+  // the server took the missing poll for a dead seat and stopped it 3 min
+  // later, and the app's Interrupt, which arrives on this poll, could not
+  // reach the turn.
+  $.prompt.submit({ text: item.text, asUser: true })
+    .then((r: any) => {
+      if (r?.drop) {
+        $.ui.log(`claudiverse: an inbox prompt was not taken: ${r.drop}`)
+        unqueue($, item.id)
+        idleAgain($)
+      }
+    })
+    .catch((err: unknown) => {
+      $.ui.log(`claudiverse: could not submit an inbox prompt: ${String((err as any)?.message ?? err)}`)
+      unqueue($, item.id)
+      idleAgain($)
+    })
+}
+
+// "Send now": end main's running turn, then submit. The prompts wait in
+// afterAbort until main's turn.complete (or ABORT_WAIT_MS), listed as
+// "interrupting" meanwhile.
+function interruptFor($: any, item: Queued) {
+  item.state = 'interrupting'
+  promptQueue.push(item)
+  afterAbort.push(item)
+  sendQueue($)
+  const running = turnId!
+  $.turn.abort({ turnId: running }).catch((err: unknown) => {
+    $.ui.log(`claudiverse: interrupt for a sent prompt failed: ${String((err as any)?.message ?? err)}`)
+    releaseAfterAbort($)
+  })
+  $.clock.after(ABORT_WAIT_MS, () => releaseAfterAbort($))
+}
+
+function releaseAfterAbort($: any) {
+  const waiting = afterAbort
+  afterAbort = []
+  for (const item of waiting) submitPrompt($, item)
+}
+
+function deliver($: any, text: string, meta: { id?: string; interrupt?: boolean } = {}) {
   const slash = text.trim().match(/^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/)
   if (slash) {
     const [, command, args] = slash
@@ -221,15 +379,14 @@ function deliver($: any, text: string) {
       .finally(() => idleAgain($))
     return
   }
-  // Not awaited. A prompt delivered mid-turn is queued, and its submit
-  // resolves only when that queued turn STARTS (measured on 2.1.291): the
-  // inbox stopped for the rest of the running turn, the server took the
-  // missing poll for a dead seat and stopped it 3 min later, and the app's
-  // Interrupt, which arrives on this poll, could not reach the turn.
-  $.prompt.submit({ text, asUser: true }).catch((err: unknown) => {
-    $.ui.log(`claudiverse: could not submit an inbox prompt: ${String((err as any)?.message ?? err)}`)
-    idleAgain($)
-  })
+  const item: Queued = { id: meta.id ?? `seat-${++localPromptId}`, text, queued_at: new Date().toISOString(), state: 'queued' }
+  if (meta.interrupt && turnId) interruptFor($, item)
+  else if (afterAbort.length) {
+    // Behind a Send now that is still interrupting: keep the order.
+    promptQueue.push(item)
+    afterAbort.push(item)
+    sendQueue($)
+  } else submitPrompt($, item)
 }
 
 // The retry names the seat's state as an inbox event ("Stop": no turn is
@@ -411,7 +568,7 @@ function registerUntilUp($: any, wait: number) {
 
 // The seat is registered: show it, report ready for cv_send, start the inbox.
 function goOnline($: any) {
-  $.ui.status(`claudiverse · ${cfg!.title}`)
+  onlineStatus($)
   pending.push({ type: 'idle' })
   flush($)
   poll($, ++pollGen, 'SessionStart')
@@ -518,11 +675,12 @@ export const register: Register = (on, options) => {
     }
 
     const v = await $.session.version()
+    const mod = await modVersion($)
     registration = {
       title: cfg.title,
       claude_session_id: sessionId,
       working_directory: e.cwd,
-      client_version: `${v.version} (Claude Code) [claudiverse-mod]`,
+      client_version: `${v.version} (Claude Code) [claudiverse-mod${mod ? ` ${mod}` : ''}]`,
       host: cfg.host,
       fleet: cfg.fleet,
       // No launcher named or placed this session: a `claude` typed in a
@@ -555,6 +713,8 @@ export const register: Register = (on, options) => {
   // Main-conversation rows only: a subagent's rows carry an agentId.
   on('session.append', async ($, e, next) => {
     const stored = await next(e)
+    if (e.agentId === undefined && e.message.type === 'user' && promptQueue.length)
+      promptsEntered($, userText(stored?.message?.content ?? e.message.content))
     const mirrored = row != null && (e.message.type === 'user' || e.message.type === 'assistant')
     // When the row was stored: the apps' message times and day dividers. The
     // append carries no time of its own, and the server's arrival time is late
@@ -630,6 +790,23 @@ export const register: Register = (on, options) => {
     return r
   })
 
+  // A background task's completion notice reaches main as a prompt (into the
+  // running turn, or starting one): the task leaves the apps' list then. Up to
+  // 0.12.0 it stayed until main's next turn ended, and showed as running after
+  // it had finished (an interrupted foreground job that went on in the
+  // background, measured 2026-10-15).
+  on('prompt.submit', async ($, e: any, next) => {
+    const r = await next(e)
+    if (row != null && e.origin?.kind === 'task-notification' && typeof e.text === 'string') {
+      const n = taskNotice(e.text)
+      if (n && TERMINAL.has(n.status)) {
+        finishedTasks.add(n.id)
+        if (background.delete(n.id)) sendBackground($)
+      }
+    }
+    return r
+  })
+
   // What is still in flight as main's turn ends, by the engine's own count.
   // A task's start time is the one its call recorded here, if it was seen.
   on('classic.Stop', async ($, e: any, next) => {
@@ -638,6 +815,7 @@ export const register: Register = (on, options) => {
       const startedAt = new Map([...background].map(([id, t]) => [id, t.started_at]))
       background.clear()
       for (const t of e.background_tasks) {
+        if (finishedTasks.has(t.id)) continue
         background.set(t.id, {
           id: t.id, type: t.type, status: t.status, description: t.description, command: t.command,
           agent_type: t.agent_type, server: t.server, tool: t.tool, name: t.name, started_at: startedAt.get(t.id),
@@ -678,7 +856,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
     if (row == null || !cfg) return next(e)
     await flushNow($)
-    $.ui.status(`claudiverse · ${cfg.title} · question sent: answer here or in claudiverse`)
+    onlineStatus($, 'question sent: answer here or in claudiverse')
     const stop = { done: false }
     const local = next(e).then(
       (result) => ({ result }),
@@ -687,7 +865,7 @@ export const register: Register = (on, options) => {
     const remote = answerRemotely($, e, stop).then((reply) => (reply ? { reply } : local))
     const first: any = await Promise.race([local, remote])
     stop.done = true
-    $.ui.status(`claudiverse · ${cfg.title}`)
+    onlineStatus($, '')
     if (!('reply' in first)) {
       await withdrawQuestion($, e.tool_use_id)
       if ('error' in first) throw first.error
@@ -748,7 +926,7 @@ export const register: Register = (on, options) => {
     cfg.title = name
     registration.title = name
     if (await registerSeat($)) {
-      $.ui.status(`claudiverse · ${name}`)
+      onlineStatus($)
       poll($, ++pollGen)
     }
     return r
@@ -796,9 +974,17 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Main's turn only. Since 2.1.299 turn.start fires for a subagent's or a
+  // teammate's turn too (e.agentId set), and turn.complete keeps main's turnId
+  // through an agent's end: an agent's start here aimed the app's Interrupt at
+  // the agent, and one starting after main's turn left a stale turnId, so the
+  // seat never reported idle again until its next turn.
   on('turn.start', async ($, e, next) => {
-    turnId = e.turnId
-    turnError = null
+    if (e.agentId === undefined) {
+      turnId = e.turnId
+      turnError = null
+      promptsEntered($, e.text)
+    }
     return next(e)
   })
 
@@ -823,6 +1009,18 @@ export const register: Register = (on, options) => {
       return r
     }
     turnId = null
+    if (afterAbort.length) releaseAfterAbort($)
+    else if (promptQueue.length) {
+      // Claude starts a queued prompt as soon as main is idle; one still
+      // listed after QUEUE_STALE_MS of idle never started.
+      $.clock.after(QUEUE_STALE_MS, () => {
+        if (turnId || afterAbort.length) return
+        const stale = promptQueue.filter((p) => p.state === 'queued')
+        if (!stale.length) return
+        promptQueue = promptQueue.filter((p) => p.state !== 'queued')
+        sendQueue($)
+      })
+    }
     // A turn that died on an API error (the pool empty, the stream cut) is
     // idle all the same, and says why, so the row reads truthfully and the
     // server's reject-busy delivery (a continue, a cv_send) reaches it.

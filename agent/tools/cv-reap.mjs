@@ -244,6 +244,47 @@ export async function commitCheck(dir, before, transcript, policy = "allowed") {
   return { kind: "quiet", why: mine.length ? `its ${mine.length} commit(s) are on a remote` : "it made no commits", mine, foreign };
 }
 
+// --commit-branches: whether the commits the worker made since the spawn are
+// all on branches the lane allows (`pattern`, a git branch glob, e.g.
+// "my-fleet-xps13-*"). A commit is allowed when at least one local branch
+// matching the pattern contains it AND no other local branch does: a commit on
+// the mainline with a fleet branch made at the same commit still moved the
+// mainline. A commit on a detached HEAD only is on no branch, so it is not
+// allowed either. Without the transcript, every new commit counts as the
+// worker's. Returns {kind: "quiet" | "violation" | "unverifiable", why, bad}.
+export async function branchCheck(dir, before, transcript, pattern) {
+  if (!Array.isArray(before) || !before.length) return { kind: "unverifiable", why: "the refs at the spawn are unknown", bad: [] };
+  const log = await git(dir, "log", "--format=%H %ct %s", "HEAD", "--branches", "--not", ...before);
+  if (!log.ok) return { kind: "unverifiable", why: `listing the commits since the spawn failed: ${log.out}`, bad: [] };
+  if (!log.out) return { kind: "quiet", why: "no commits since the spawn", bad: [] };
+  let commits = log.out.split("\n").filter(Boolean).map((l) => {
+    const [sha, ct, ...subject] = l.split(" ");
+    return { sha, at: Number(ct) * 1000, subject: subject.join(" ") };
+  });
+  if (transcript?.length) {
+    const calls = gitWriteCalls(transcript);
+    commits = commits.filter((c) => madeBy(c, calls));
+  }
+  const allowedOut = await git(dir, "branch", "--list", pattern, "--format=%(refname:short)");
+  if (!allowedOut.ok) return { kind: "unverifiable", why: `listing the branches matching ${pattern} failed: ${allowedOut.out}`, bad: [] };
+  const allowed = new Set(allowedOut.out.split("\n").filter(Boolean));
+  const bad = [];
+  for (const c of commits) {
+    const on = await git(dir, "branch", "--contains", c.sha, "--format=%(refname:short)");
+    if (!on.ok) return { kind: "unverifiable", why: `finding the branches holding ${c.sha.slice(0, 8)} failed: ${on.out}`, bad: [] };
+    const branches = on.out.split("\n").filter((b) => b && !b.startsWith("("));
+    const other = branches.filter((b) => !allowed.has(b));
+    if (!branches.length) bad.push(`${short(c)} (on no branch)`);
+    else if (other.length || !branches.some((b) => allowed.has(b))) bad.push(`${short(c)} (on ${other.join(", ") || branches.join(", ")})`);
+  }
+  if (!bad.length) return { kind: "quiet", why: `its ${commits.length} commit(s) are only on ${pattern} branches`, bad };
+  return {
+    kind: "violation",
+    why: `${bad.length} commit(s) not only on ${pattern} branches${transcript?.length ? "" : " (no transcript, so every new commit counts)"}: ${bad.join("; ")}`,
+    bad,
+  };
+}
+
 // A git WORKTREE shares its parent's object store, so a commit made here is
 // already in that store — what disappears is the REF, when the slot is reused
 // and the branch is reset or deleted. So preservation costs one local ref

@@ -209,13 +209,14 @@ This is what `cv_pending` calls (debug only; never poll it). Returns the listene
 
 ### POST /api/notify/send
 
-This is what `cv_send` calls (after resolving a title to a session id). Params: `session_id`, `content`, optional `force`.
+This is what `cv_send` calls (after resolving a title to a session id), and the apps' Send. Params: `session_id`, `content`, optional `force`, optional `interrupt`, optional `client_send_id` (see Retries below).
 
 Reject-busy: the message is delivered only if the target seat is idle; a busy seat is not queued, and the caller must hold the message and retry on the seat's next idle. The response is always `200` with a `status`:
 
 | `status` | Extra fields | Meaning |
 |---|---|---|
-| `delivered` | none | Sent to the seat; the Room marks it busy |
+| `held` | `message_id`, `deliver_at` | An app's `force` send to a busy seat, held for its cancel window (below). Not delivered yet |
+| `delivered` | `message_id` (app and super tokens only) | Sent to the seat; the Room marks it busy. `message_id` is a random url-safe id (16 characters) that the seat's inbox item and its `prompt_queue` row carry, so an app can find its message in the seat's queue |
 | `busy` | `hint` | Not delivered. `hint` is the first 120 characters of the seat's latest assistant text, or `"in progress"` |
 | `stopped` | `error`, `live_session_id` | The session row is not `running`. Nothing was delivered. `live_session_id` is the same title's running non-proxy row (or `null`); re-address to it |
 | `refused` | `error` | A "mod" seat (client version contains `[claudiverse-mod`) was sent text starting with `/` other than `/compact`; only `/compact` is run |
@@ -224,6 +225,20 @@ Reject-busy: the message is delivered only if the target seat is idle; a busy se
 `404 {"error":"session not found"}` if `session_id` is missing or not one of the token user's sessions.
 
 `force: true` (or `"true"`) delivers to a busy seat via `Room.force_message/2`. It is app-only: a token whose context is not `app` or `super` gets `403 {"error":"force is app-only"}`, checked before the session is looked up, so a refusal cannot be mistaken for `busy`. Seats use the shared `api` token and therefore cannot force.
+
+**The cancel window.** An app's `force` send (without `interrupt`) to a seat that is not idle is not delivered at once: the Room holds it (`Room.queue_message/3`) and answers `{"status": "held", "message_id", "deliver_at"}`, `deliver_at` 15 s later (ISO-8601 UTC, milliseconds). It goes out as a force send, with its `message_id`, when the seat goes idle or at `deliver_at`, whichever is first: 15 s is a limit, never a wait. Held messages go out in send order, and before anything sent to the seat after them: a later send to the idle seat, a Send now of a new message (`interrupt: true`), or a reject-busy send that finds it idle takes the held ones with it, ahead of it. A seat that is idle when the send arrives gets it at once (`delivered`), as before. The channel's `send_message` with `force` holds the same way. An `api` token's sends are never held.
+
+- `DELETE /api/notify/held/:message_id` (app or super): take it back. `{"status": "cancelled"}` while held (and if asked again), `{"status": "too_late"}` once it went out, 404 for an id that is not one of the user's seats'.
+- `POST /api/notify/held/:message_id/now` (app or super): send it at once with interrupt, as `interrupt: true` does; the messages held before it go out ahead of it, later ones stay held. `{"status": "delivered", "message_id"}`, or `too_late`, `cancelled`, 404 as above.
+- Either with another token: 403 `{"error": "held messages are app-only"}`.
+
+Viewers see what is held: a `message` event `{"type": "held_messages", "held": [{"id", "text", "held_at", "deliver_at"}]}`, the whole list, sent on every change (replace it, never merge), and `held` in the channel's replay. It is never stored, so it is not part of a seat's history. Once delivered, a message is the mod's to report, in its `prompt_queue`.
+
+Holds are in the Room's memory, each also written to `held_messages` (`HeldMessages`), which is how a cancel finds its seat and how a late one learns it is too late. A server restart drops none: a Room that starts holds its seat's still-held messages again, with a fresh 15 s window (the seat may not be connected yet), and logs `[held] session=<id>: <n> held message(s) carried over a restart`. Delivered and cancelled rows are kept a day. `held_window_ms` (application env) sets the window; 15 000 by default.
+
+**Retries.** An app's send is idempotent against a retry: a `force` or `interrupt` send that repeats one of the seat's app sends of the last 120 s, of the same kind (a Send matches a Send, a Send now a Send now), is answered with that message's `status`, `message_id` and, while still held, `deliver_at`, and nothing is sent or held again. A repeat is the same `client_send_id` when the request gives one (optional, 1 to 128 bytes; a new id is a new message whatever its text), else the same text. A message still held always counts, however long ago it was sent; a cancelled one never does, so sending it again is a new message. Each repeat is logged as a warning, `[held] duplicate send suppressed session=<id> id=<message_id>`. Measured 2026-10-16: an app that did not know `held` re-sent one message to a seat 27 times in 100 s, and every copy reached Claude's queue. This is per Room, in memory: a server restart forgets it. `send_dedupe_ms` (application env) sets the window. The channel's `send_message` takes `client_send_id` too.
+
+`interrupt: true` (or `"true"`) implies `force` and is app-only in the same way (`403 {"error":"interrupt is app-only"}`). It asks the seat to end its current turn and then run the message (the apps' Send now). The server only carries the flag: it reaches a mod seat's inbox item (`claudiverse-seat` 0.12.0 acts on it, see [mirror-inbox-liveness.md](mirror-inbox-liveness.md)). A seat that receives prompts any other way gets the text alone, as a force send. An app's send without `force` or `interrupt` is still reject-busy, and is given a `message_id` when delivered.
 
 ```bash
 curl -s -X POST https://claudiverse.example/api/notify/send \

@@ -7,16 +7,26 @@ import { getSession } from "../api/sessions";
 import type { Session } from "../lib/types";
 import { modelChoice, modelLabel } from "../lib/models";
 import { useModels } from "../hooks/useModels";
+import { hasAppPowers } from "../lib/appOnly";
+import { sendNotice, type SendHow } from "../lib/outbox";
+import { cancelHeld, sendHeldNow, type HeldResult } from "../api/notify";
 import MessageBubble from "../components/MessageBubble";
+import Outbox from "../components/Outbox";
 import PermissionDialog from "../components/PermissionDialog";
 import styles from "./SessionPage.module.css";
 
 export default function SessionPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { token } = useAuth();
+  const { token, scope } = useAuth();
   const [session, setSession] = useState<Session | null>(null);
   const [input, setInput] = useState("");
+  // Why the last send did not reach the seat; null once one does.
+  const [notice, setNotice] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  // An app-powered sign-in sends into Claude's own queue (Send) or ends the
+  // current turn first (Send now); any other only reaches an idle seat.
+  const appSend = hasAppPowers(scope);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const sessionId = Number(id);
@@ -33,6 +43,8 @@ export default function SessionPage() {
     messages,
     permissionRequests,
     connected,
+    queue,
+    held,
     sendMessage,
     respondToPermission,
     interrupt,
@@ -82,11 +94,33 @@ export default function SessionPage() {
     return ids;
   }, [messages]);
 
+  // The text stays in the box until the seat has it: a busy seat or a
+  // refusal must not cost the operator what they typed.
+  async function send(how: SendHow) {
+    const text = input.trim();
+    if (!text || sending) return;
+    setSending(true);
+    const result = await sendMessage(text, how);
+    setSending(false);
+    const why = sendNotice(result);
+    setNotice(why);
+    if (!why) setInput("");
+  }
+
+  // A held Send taken back or sent now: only a refusal is worth a word.
+  async function onHeld(act: (id: string) => Promise<HeldResult>, id: string) {
+    const r = await act(id);
+    const why: Partial<Record<HeldResult["status"], string>> = {
+      too_late: "Too late: it has already gone to the seat.",
+      not_found: "That message is no longer held.",
+      error: "No answer from the server; try again.",
+    };
+    setNotice(why[r.status] ?? null);
+  }
+
   function handleSend(e: React.FormEvent) {
     e.preventDefault();
-    if (!input.trim()) return;
-    sendMessage(input.trim());
-    setInput("");
+    send(appSend ? "force" : "send");
   }
 
   if (!session) return null;
@@ -156,6 +190,12 @@ export default function SessionPage() {
       </main>
 
       <footer className={styles.footer}>
+        <Outbox
+          queue={queue}
+          held={held}
+          onCancel={(id) => onHeld(cancelHeld, id)}
+          onSendNow={(id) => onHeld(sendHeldNow, id)}
+        />
         <form onSubmit={handleSend} className={styles.inputRow}>
           <input
             type="text"
@@ -174,14 +214,31 @@ export default function SessionPage() {
           >
             Stop
           </button>
+          {appSend && (
+            <button
+              type="button"
+              onClick={() => send("interrupt")}
+              className={styles.sendNowBtn}
+              disabled={!connected || !input.trim() || sending}
+              title="End Claude's current turn, then run this"
+            >
+              Send now
+            </button>
+          )}
           <button
             type="submit"
             className={styles.sendBtn}
-            disabled={!connected || !input.trim()}
+            disabled={!connected || !input.trim() || sending}
+            title={appSend ? "While Claude works it is held 15 s (you can cancel it), then goes into its queue" : "Delivered only while the seat is idle"}
           >
             Send
           </button>
         </form>
+        {notice && (
+          <p className={styles.notice} role="status">
+            {notice}
+          </p>
+        )}
 
         {/*
           Model switcher. `/model <name>` is a real slash command, so this is

@@ -49,7 +49,8 @@ State kept in a Room:
 | State | Detail |
 |---|---|
 | Replay buffer | Last 500 non-live-only main-thread messages, newest first, reversed on read. Seeded from the database at `init`. |
-| Agent buffer | Last 300 `agent_*` rows (`agent_started`, `agent_message`, `agent_turn_complete`, `agent_ended`, `agents`), kept apart so a busy fork cannot push main's history out. Also the latest `agents` list and `background_tasks` list. |
+| Agent buffer | Last 300 `agent_*` rows (`agent_started`, `agent_message`, `agent_turn_complete`, `agent_ended`, `agents`), kept apart so a busy fork cannot push main's history out. Also the latest `agents` list, `background_tasks` list and `prompt_queue`. |
+| `held` | An app's Sends held in their cancel window, oldest first, each with its deadline timer; held again from `held_messages` at `init` (see [notifications.md](notifications.md#post-apinotifysend)). |
 | `idle` / `readiness_known` | Idle is true only after a mirrored `{"type": "idle"}` frame (or a `cvstate` heartbeat that says so). At `init`, the last stored `idle_transition` event restores it. |
 | `pending_permissions` | `request_id` to the original `control_request` message (see below). |
 | `permission_mode` | The mode as the seat last reported it; `nil` if never reported. |
@@ -62,12 +63,13 @@ State kept in a Room:
 - `cvstate` heartbeat: not stored; reconciles the idle flag and logs `idle_reconcile` / `tasks` events.
 - `session_ended`: ends the session (status `stopped`, or `crashed` for a non-zero `exit_code`) and broadcasts `session_ended`.
 - `background_tasks`: stored, broadcast as `message`, and kept as Room state.
+- `prompt_queue` (claudiverse-seat 0.12.0): the seat's own prompt queue, the apps' Outbox, `{"type": "prompt_queue", "queue": [{"id", "text", "queued_at", "state": "queued" | "interrupting"}]}`. The whole queue each time: it replaces the last, never merges. Stored, broadcast as `message`, and kept as Room state (seeded at `init` from the newest stored row, so it survives a Room restart). It is not a turn: it does not change `idle`. It is kept out of the replay buffer, and out of a resumed seat's earlier conversation.
 - `agent_*` types: stored, broadcast, put in the agent buffer; they never change main's idle state or permissions.
 - Everything else: images are moved to the file store, a timestamp is stamped, the model is noted, the row is stored (unless live-only), added to the replay buffer (unless live-only), broadcast as `message`, forwarded to the notification router for `idle`, `assistant` (AskUserQuestion) and `compact` types, and sets `idle` to `type == "idle"`. A transition of the flag is recorded as an `idle_transition` event.
 - **Live-only types** are broadcast but neither stored nor buffered: `stream_event`, `progress`, `set_in_progress_tool_use_ids`, `interruptible_tool_in_progress`, `stream_request_start`.
 - A `control_request` whose `request.subtype` is `can_use_tool` is a permission prompt: it is saved in `pending_permissions` and also broadcast as `permission_request`.
 
-**Prompt delivery** (`send_message/2`): only if the Room is idle. If idle, the message is delivered and the Room flips to busy; if busy it is rejected with `{:busy, hint}`, where `hint` is the first 120 characters of the newest assistant text (or `"in progress"`). The route is the seat's MCP channel, else its inbox poller, else the sidecar (`remote_input`). `force_message/2` takes the same route without the idle check (used by the app's force send, see [notifications.md](notifications.md)). (`inject/2`, which skips the idle check, has no callers.) Route selection details: [mirror-inbox-liveness.md](mirror-inbox-liveness.md).
+**Prompt delivery** (`send_message/3`): only if the Room is idle. If idle, the message is delivered and the Room flips to busy; if busy it is rejected with `{:busy, hint}`, where `hint` is the first 120 characters of the newest assistant text (or `"in progress"`). The route is the seat's MCP channel, else its inbox poller, else the sidecar (`remote_input`). `force_message/3` takes the same route without the idle check (used by the app's force send, see [notifications.md](notifications.md)). An app's send also carries a message id and its interrupt flag, which only the inbox route passes on ([mirror-inbox-liveness.md](mirror-inbox-liveness.md)). (`inject/2`, which skips the idle check, has no callers.) Route selection details: [mirror-inbox-liveness.md](mirror-inbox-liveness.md).
 
 **Interrupt**: if the Room is not idle and no inbox poller is linked, the machine's host agent is asked to press Escape in the seat's tmux session (async); a `remote_interrupt` event is also sent to the sidecar, but the patched runtime has no handler for it.
 
@@ -322,7 +324,7 @@ Events from an **observer** (ignored from sidecars; any unmatched event or role 
 
 | Event | Payload | Reply |
 |---|---|---|
-| `send_message` | `{"content": "text"}` | `{status: "delivered"}`, `{status: "busy", hint: "..."}`, or `{status: "error", error: "not connected"}` (no Room). |
+| `send_message` | `{"content": "text", "force"?: true, "interrupt"?: true}` | `{status: "delivered"}` (plus `message_id` for an app or super token), `{status: "held", message_id, deliver_at}` (an app's `force` to a busy seat: its cancel window, see [notifications.md](notifications.md#post-apinotifysend)), `{status: "busy", hint: "..."}`, or `{status: "error", error: "not connected"}` (no Room). `force` and `interrupt` (which implies force) are app-only: any other token gets the error reply `{reason: "only the operator's app may force a send or interrupt a seat"}`. Unlike `POST /api/notify/send` it does not check for a stopped row or a slash command to a mod seat. |
 | `interrupt` | `{}` | none |
 | `permission_response` | `{"request_id": "...", "decision": "allow" \| "deny" \| ...}` | `ok`. An `allow` needs an `app`/`super` token, else `{reason: "only the operator's app may allow a permission prompt"}`. Any other decision is treated as a deny by the Room's routes that only know allow and deny. An unknown or already-taken `request_id` is ignored. |
 | `send_raw` | `{"data": "..."}` | `ok`; app/super token only, else `{reason: "only the operator's app may send keystrokes to a seat"}`. Sent to the sidecar as `remote_raw`. |
@@ -362,6 +364,8 @@ Events pushed to the **sidecar** only (from the Room):
   "agents": [ ... ],
   "busy_agents": 0,
   "background_tasks": [ ... ],
+  "prompt_queue": [ {"id": "...", "text": "...", "queued_at": "...", "state": "queued"} ],
+  "held": [ {"id": "...", "text": "...", "held_at": "...", "deliver_at": "..."} ],
   "pending_permissions": [ {"request_id": "...", "tool_name": "...", ...} ]
 }
 ```
@@ -373,7 +377,7 @@ Events pushed to the **sidecar** only (from the Room):
 - **Join returns `not_found`.** The id is not a session of the token's user. Check the token belongs to the same user as the seat.
 - **Join returns `host tokens cannot join seats`.** A host-agent token was used. Use an `api`, `app` or `super` token.
 - **Viewer sees `{status: "error", error: "not connected"}` on `send_message`.** The session has no Room (stopped session, or server restarted and nothing has reconnected). Wait for the seat to reconnect, or check `GET /api/sessions/:id` (`live` is `null`).
-- **`send_message` returns `busy`.** By design: messages are rejected, not queued, while the Room is not idle. Retry when the seat goes idle. If a seat sits idle but reads busy right after a server restart, see the readiness notes in [mirror-inbox-liveness.md](mirror-inbox-liveness.md).
+- **`send_message` returns `busy`.** By design: messages are rejected, not queued, while the Room is not idle (unless an app token sends with `force` or `interrupt`). Retry when the seat goes idle. If a seat sits idle but reads busy right after a server restart, see the readiness notes in [mirror-inbox-liveness.md](mirror-inbox-liveness.md).
 - **A running seat shows as `stopped` or vanishes from the default list.** The default list shows `running` only. A seat that lost its socket for longer than `sidecar_grace_ms` is marked `stopped`; re-joining the channel sets it back to `running`. Use `?status=all` to see history.
 - **Joining with a zero-padded id.** `session:0042` joins session 42; the channel then also subscribes to the Room's canonical topic `session:42` so broadcasts still arrive. Prefer the plain integer id.
 - **`permission_mode` returns 504.** The seat did not answer: a runtime without the mode hook ignores the request. 503 means no sidecar and no machine to fall back on.

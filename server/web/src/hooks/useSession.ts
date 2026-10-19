@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Channel } from "phoenix";
 import { getSocket } from "../lib/socket";
 import type { SDKMessage, PermissionRequest } from "../lib/types";
+import { heldMessages, promptQueue, type HeldMessage, type QueuedPrompt, type SendHow, type SendResult } from "../lib/outbox";
 
 interface UseSessionOptions {
   sessionId: number;
@@ -13,7 +14,12 @@ interface UseSessionReturn {
   messages: SDKMessage[];
   permissionRequests: PermissionRequest[];
   connected: boolean;
-  sendMessage: (content: string) => void;
+  /** The seat's own prompt queue, as it last reported it (the Outbox). */
+  queue: QueuedPrompt[];
+  /** The Sends the server holds in their cancel window, oldest first. */
+  held: HeldMessage[];
+  /** "force" and "interrupt" are an app-powered sign-in's; the server refuses them for any other. */
+  sendMessage: (content: string, how?: SendHow) => Promise<SendResult>;
   respondToPermission: (requestId: string, decision: "allow" | "deny") => void;
   interrupt: () => void;
 }
@@ -26,6 +32,8 @@ export function useSession({
   const [messages, setMessages] = useState<SDKMessage[]>([]);
   const [permissionRequests, setPermissionRequests] = useState<PermissionRequest[]>([]);
   const [connected, setConnected] = useState(false);
+  const [queue, setQueue] = useState<QueuedPrompt[]>([]);
+  const [held, setHeld] = useState<HeldMessage[]>([]);
   const channelRef = useRef<Channel | null>(null);
 
   useEffect(() => {
@@ -55,12 +63,24 @@ export function useSession({
 
     // A replay also carries the prompts asked before this page joined (an
     // older server sends none), so they can still be answered here.
-    channel.on("replay", (payload: { messages: SDKMessage[]; pending_permissions?: PermissionRequest[] }) => {
+    channel.on("replay", (payload: { messages: SDKMessage[]; pending_permissions?: PermissionRequest[]; prompt_queue?: unknown; held?: unknown }) => {
       setMessages(payload.messages);
       setPermissionRequests(payload.pending_permissions ?? []);
+      setQueue(promptQueue(payload.prompt_queue));
+      setHeld(heldMessages(payload.held));
     });
 
     channel.on("message", (msg: SDKMessage) => {
+      // The seat's whole queue, replacing the last: the Outbox, not a message.
+      if (msg.type === "prompt_queue") {
+        setQueue(promptQueue(msg.queue));
+        return;
+      }
+      // The whole held list, replacing the last; live only, not a message.
+      if (msg.type === "held_messages") {
+        setHeld(heldMessages(msg.held));
+        return;
+      }
       setMessages((prev) => {
         // Defence in depth against a re-delivery the fixes above did not
         // prevent. Keyed on the message's own uuid ONLY — content is not a safe
@@ -97,9 +117,20 @@ export function useSession({
     };
   }, [sessionId, token, role]);
 
-  const sendMessage = useCallback((content: string) => {
-    channelRef.current?.push("send_message", { content });
-  }, []);
+  const sendMessage = useCallback(
+    (content: string, how: SendHow = "send") =>
+      new Promise<SendResult>((resolve) => {
+        const channel = channelRef.current;
+        if (!channel) return resolve({ status: "error", error: "not connected" });
+        const flags = how === "send" ? {} : { [how]: true };
+        channel
+          .push("send_message", { content, ...flags })
+          .receive("ok", (r: SendResult) => resolve(r))
+          .receive("error", (r: { reason?: string }) => resolve({ status: "error", error: r?.reason }))
+          .receive("timeout", () => resolve({ status: "timeout" }));
+      }),
+    []
+  );
 
   const respondToPermission = useCallback(
     (requestId: string, decision: "allow" | "deny") => {
@@ -119,6 +150,8 @@ export function useSession({
     messages,
     permissionRequests,
     connected,
+    queue,
+    held,
     sendMessage,
     respondToPermission,
     interrupt,

@@ -49,6 +49,8 @@ defmodule ClaudiverseServerWeb.HostController do
   # As the agent checks it: a model id or alias, with a [1m] suffix.
   @model ~r/\A[A-Za-z0-9._:\[\]-]{1,100}\z/
   @max_prompt 20_000
+  @runtimes ~w(claude pi)
+  @max_write 8
 
   def index(conn, _params) do
     user_id = conn.assigns.current_user.id
@@ -124,7 +126,12 @@ defmodule ClaudiverseServerWeb.HostController do
     prompt = params["prompt"]
     model = if params["model"] in [nil, ""], do: nil, else: params["model"]
     pooled = params["pooled"]
-    asked = Enum.reject([model && "model", is_boolean(pooled) && "pooled"], &(&1 in [nil, false]))
+    # runtime "pi": a pi seat (the panic seat, on the machine's own pi model),
+    # its writes limited to `write` (folders; the agent checks them against its
+    # roots). The agent refuses what does not apply to a pi seat.
+    runtime = if params["runtime"] in [nil, ""], do: nil, else: params["runtime"]
+    write = params["write"]
+    asked = Enum.reject([model && "model", is_boolean(pooled) && "pooled", runtime && "runtime", write && "write"], &(&1 in [nil, false]))
 
     cond do
       not Accounts.app_powers?(conn.assigns[:token_context]) ->
@@ -148,6 +155,12 @@ defmodule ClaudiverseServerWeb.HostController do
       not (is_nil(pooled) or is_boolean(pooled)) ->
         conn |> put_status(:bad_request) |> json(%{error: "pooled must be true or false"})
 
+      not (is_nil(runtime) or runtime in @runtimes) ->
+        conn |> put_status(:bad_request) |> json(%{error: "runtime must be one of #{Enum.join(@runtimes, ", ")}"})
+
+      not (is_nil(write) or write_list?(write)) ->
+        conn |> put_status(:bad_request) |> json(%{error: "write must be a list of 1-#{@max_write} folder paths"})
+
       # An older agent would start the seat without them, silently.
       (missing = unoffered(conn.assigns.current_user.id, host, asked)) != [] ->
         conn |> put_status(:conflict)
@@ -157,6 +170,8 @@ defmodule ClaudiverseServerWeb.HostController do
         args = %{"path" => params["path"], "title" => title, "mode" => mode, "prompt" => prompt}
         args = if model, do: Map.put(args, "model", model), else: args
         args = if is_boolean(pooled), do: Map.put(args, "pooled", pooled), else: args
+        args = if runtime, do: Map.put(args, "runtime", runtime), else: args
+        args = if write, do: Map.put(args, "write", write), else: args
 
         case Hosts.spawn(conn.assigns.current_user.id, host, args) do
           {:ok, spawn_id} -> conn |> put_status(:accepted) |> json(%{spawn_id: spawn_id})
@@ -243,6 +258,9 @@ defmodule ClaudiverseServerWeb.HostController do
   # stop or start seats.
   # What of `asked` the host's online agent doesn't offer. An offline host
   # offers nothing to check against: the spawn is 504 anyway.
+  defp write_list?(w),
+    do: is_list(w) and length(w) in 1..@max_write and Enum.all?(w, &(is_binary(&1) and &1 != "" and byte_size(&1) <= 4096))
+
   defp unoffered(_user_id, _host, []), do: []
 
   defp unoffered(user_id, host, asked) do

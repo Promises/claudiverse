@@ -414,7 +414,7 @@ defmodule ClaudiverseServer.Sessions do
 
   def recent_payloads(session_id, limit) do
     from(m in Message,
-      where: m.session_id == ^session_id and m.type not in ["stream_event", "background_tasks"] and m.type not in @agent_types,
+      where: m.session_id == ^session_id and m.type not in ["stream_event", "background_tasks", "prompt_queue"] and m.type not in @agent_types,
       order_by: [desc: m.sequence],
       limit: ^limit,
       select: {m.payload, m.inserted_at}
@@ -472,6 +472,21 @@ defmodule ClaudiverseServer.Sessions do
     end
   end
 
+  @doc "The seat's prompt queue as the mod last reported it (a `prompt_queue` row), else []."
+  def latest_prompt_queue(session_id) do
+    from(m in Message,
+      where: m.session_id == ^session_id and m.type == "prompt_queue",
+      order_by: [desc: m.sequence],
+      limit: 1,
+      select: m.payload
+    )
+    |> Repo.one()
+    |> case do
+      %{"queue" => queue} when is_list(queue) -> queue
+      _ -> []
+    end
+  end
+
   @doc "The seat's background work as the mod last reported it (a `background_tasks` row), else []."
   def latest_background_tasks(session_id) do
     from(m in Message,
@@ -519,8 +534,9 @@ defmodule ClaudiverseServer.Sessions do
 
   defp newest_payloads([id | older], left, acc) do
     payloads =
-      # Stream fragments stay out of replay (see Room's buffer).
-      from(m in Message, where: m.session_id == ^id and m.type != "stream_event", order_by: [desc: m.sequence], limit: ^left, select: m.payload)
+      # Stream fragments stay out of replay (see Room's buffer), and so does
+      # an earlier row's prompt queue: it was that seat's, not this one's.
+      from(m in Message, where: m.session_id == ^id and m.type not in ["stream_event", "prompt_queue"], order_by: [desc: m.sequence], limit: ^left, select: m.payload)
       |> Repo.all()
       |> Enum.reverse()
 

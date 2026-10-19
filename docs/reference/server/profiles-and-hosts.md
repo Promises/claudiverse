@@ -218,13 +218,25 @@ Rules, from `Adopt`:
 Only idle seats, strictly, checked by the server and then again by the machine right before the stop:
 
 - running, on a machine that is online; not a runner's worker (origin `runner`); not the caller's own seat (`caller`) unless `include_self`;
-- the filters: `fleets`, `exclude_fleets`, `exclude_session_ids`; `session_ids` (exactly those); a paused fleet's seats left out unless `exclude_paused: false` or named; a protected seat (its profile's `protected`) only when named in `session_ids`, or alone with `confirm_protected`; `only_outdated` (its client version is not the version it would get);
-- its room idle, readiness known, no agent working, no background task running, no permission prompt open, no AskUserQuestion open (the last one in its replay with no answer after it), and nothing from it for 60 s;
+- the filters: `fleets`, `exclude_fleets`, `exclude_session_ids`; `session_ids` (exactly those); a paused fleet's seats left out unless `exclude_paused: false` or named; a protected seat (its profile's `protected`) only when named in `session_ids`, or alone with `confirm_protected`; `only_outdated`: its Claude Code version is not the version it would get (the machine's `spawn.version`; a seat with no version, or a machine that names none, counts as outdated), or its mod's version is not the one in the runtime it would get (the `runtimes` entry named by `spawn.runtime`, its `mod_version`, host agent 0.16.0). A seat's mod version is read from its client version, `2.1.300 (Claude Code) [claudiverse-mod 0.12.1]` (claudiverse-seat 0.12.1+); a seat that reports none where the runtime has one is outdated, and a restart moves it onto a versioned mod. The mod is compared only where the machine reports a `mod_version`;
+- its room idle, readiness known, no agent working, no background task running, no permission prompt open, no AskUserQuestion open (the last one in its replay with no answer after it), and nothing from it for 60 s (or `min_idle_s`, when an auto-restart asks for longer);
 - then the machine (`restart_plan`): its own record idle for 60 s (300 s in a plain terminal, where unsent text cannot be seen), no dialog and nothing typed in a tmux prompt, its conversation in its config folder, and every check its start will make, so a seat that could not start again is never stopped: `max_seats` above all (`max_seats`: the seat being restarted is counted out, but one its agent did not start needs a free place).
 
 A seat that fails a check is skipped with its reason, never queued; so is one its machine refuses at the restart itself, before the stop (it went busy, or it could no longer start again). In a dry run nothing has been restarted, so each seat's plan is checked with the places under `max_seats` that the seats planned before it on the same machine would take (`taking` in `restart_plan`). A bulk restart goes one seat at a time: each waits for its new row to register (a mod seat re-registers on its own row) and reads its client version, up to 90 s, before the next; a row the restart replaced is ended. A seat started again whose row does not register in that time is `failed` (`not_registered`): it may be running, but nothing saw it come back. Its mode is the one its room last heard; with none heard, the machine uses the mode its process was started with. Effort is carried from the process's command line; a seat started without one gets the binary's default.
 
 `paused` is per fleet (`fleet_settings`, `Fleets`): `PATCH /api/fleets/:fleet {"paused"}` (app or super), and `paused` in `GET /api/fleets`.
+
+### Auto-restart of outdated idle seats
+
+`AutoRestart.Job` restarts outdated idle seats on its own, so an upgrade reaches every seat without anyone pressing Restart. It is off until the operator turns it on: `auto_restart` `{enabled, min_idle_s}` (default off, 300 s), the user's own on `GET`/`PUT /api/settings`, and a fleet's override of either field on `PATCH /api/fleets/:fleet` (see [tasks-and-runners.md](tasks-and-runners.md#runner-endpoints)). Only an app or super token may change them.
+
+Every 60 s, for each user with it on (their own setting, or any fleet's override) and each of their online machines, by name:
+
+1. The machine's running seats whose setting is on (the fleet's override where it has one, else the user's), less any seat the job restarted in the last hour.
+2. `Restarts.plan` of those, with `only_outdated`, their `min_idle_s` (never less than 60), and every check of the app's restart above. So a busy seat, a protected seat (it is never named), a runner's worker and a seat in a paused fleet are never restarted, whatever the setting. A machine that does not report the version a restarted seat gets is left alone (`no_target`), and so is a seat that is not a Claude Code seat (`not_claude_code`: its client version lacks `(Claude Code)`, as a pi seat's `pi [claudiverse-pi-seat 0.2.0]`), which its machine cannot restart.
+3. The first machine with a seat to restart gets a batch: `Restarts.run_batch`, the bulk restart's path, one seat at a time. Its `restart_batch` and `seat_restart` events carry `"origin": "auto"`, and only the seats it restarts are announced (a seat it skips would be announced every minute).
+
+Never more than one batch runs: a pass while one does starts nothing. A machine that refuses (`refused`, `max_seats`, `not_restarted`, at its plan or its restart) or fails a restart is left alone for 5 minutes, doubling to an hour, and clear again after a batch that went through. A refusal about one seat only (`not_found`, `not_allowed`) backs off that seat, for the hour, and not its machine, so the machine's other seats still move. A seat the job restarted is not restarted by it again for an hour, so one that comes back still outdated (its machine's runtime not what it reports) is not restarted in a loop. These are memory only: a server restart forgets them.
 
 ## Configuration
 
@@ -255,7 +267,7 @@ Join payload (all optional; anything of the wrong type is dropped):
 | `version` | string | agent version; adopt requires 0.9.0 or newer |
 | `remote_roots` | boolean (`true` only) | whether the machine accepts whitelist additions from the desktop |
 | `modes` | list of strings | permission modes a profile may choose here |
-| `runtimes` | list of `{"name", "version"}` | runtimes a profile may choose; entries without a string `name` are dropped |
+| `runtimes` | list of `{"name", "version", "mod_version"}` | runtimes a profile may choose; entries without a string `name` are dropped. `mod_version` (agent 0.16.0): the version in that runtime's checkout's mod `plugin.json`; null for a runtime without a mod, or a non-string |
 | `mcp` | list of strings | MCP catalog names a profile may choose |
 | `live_seats` | list of strings | agent 0.12+: the tmux sessions on the machine with a Claude Code process in their pane, at this join. Autostart uses it to start a profile whose row is a leftover (see "Profiles"). Absent when the agent is older or tmux could not say. |
 
@@ -279,8 +291,8 @@ Join `operator:events` with an `app` or `super` (or any non-host) token. Host to
 |---|---|
 | `host` | `{"name", "online", "last_seen_at"}`: a machine's agent joined or left. Refetch `GET /api/hosts` for the rest |
 | `host_spawn` | `{"spawn_id", "host", "op": "spawn"\|"resume", "title", "ok", "error", "started_as"}`; for resume also `"session_id"` (the row resumed) and `"resumed_as"` (the row the running seat registered, or null) instead of `started_as`. `error` is `"<code>: <message>"`, `"timeout"` or `"offline"` when `ok` is false |
-| `seat_restart` | One seat's restart: `{"restart_id", "batch_id" (null alone), "session_id" (the old row), "title", "host", "outcome": started\|restarted\|adopted\|skipped\|failed, "reason", "reason_code", "old_version", "new_version", "new_session_id" (the row it registered, null if not within 90 s), "killed", "note"}`. `started` comes first, then one final event. |
-| `restart_batch` | `{"batch_id", "host" (null for every machine), "state": started\|done, "total", "counts": {"restarted", "adopted", "skipped", "failed"}}` |
+| `seat_restart` | One seat's restart: `{"restart_id", "batch_id" (null alone), "session_id" (the old row), "title", "host", "outcome": started\|restarted\|adopted\|skipped\|failed, "reason", "reason_code", "old_version", "new_version", "new_session_id" (the row it registered, null if not within 90 s), "killed", "note"}`. `started` comes first, then one final event. `"origin"`: `manual` (the app's button, the API) or `auto` (AutoRestart.Job, always in a batch). |
+| `restart_batch` | `{"batch_id", "host" (null for every machine), "state": started\|done, "total", "counts": {"restarted", "adopted", "skipped", "failed"}, "origin": manual\|auto}` |
 | `profile` | `{"op", "profile"}` where `profile` is the profile as `GET /api/profiles` lists it. `op` is one of `created`, `updated`, `deleted` (profile is then only `{id, name}`), `start`, `stopped`, `renamed` |
 
 The channel also carries `runner` and `pool` events, covered in other pages. Start outcomes for a profile are `profile` events with `op: "start"`: first with status `starting`, later with `running`, `failed` and so on.
@@ -357,11 +369,12 @@ A plan entry (`seat`, each of `seats`):
 ```json
 {"session_id": 123, "title": "lorem-w1", "host": "lorem-mac", "fleet": "lorem", "origin": "spawn", "protected": false,
  "action": "restart", "reason": null, "reason_code": null, "client_version": "2.1.292", "target_version": "2.1.296",
+ "mod_version": "0.12.1", "target_mod_version": "0.12.1",
  "launch": {"via": "spawn", "argv": ["--permission-mode", "--model", "--mcp-config", "--resume"], "env": ["CLAUDE_CONFIG_DIR"],
             "carried": ["--model", "--mcp-config"], "dropped": ["--name (the seat's title is set anew)"]}}
 ```
 
-`action` is `restart`, `adopt` (a plain-terminal seat) or `skip`, with `reason` (a sentence) and `reason_code`: `busy`, `background`, `question`, `permission`, `recent_activity`, `runner`, `self`, `excluded`, `fleet`, `paused`, `protected`, `up_to_date`, `not_running`, `no_machine`, `offline`, `not_found`, `max_seats`, `refused`; and after the stop, `not_restarted` (the machine could not start it again, twice: `reason` has the command that resumes it by hand, and its row is ended) or `not_registered`. `launch` (names, never values) is there for a seat its machine looked at. An agent older than 0.14 gives `refused`, saying to update it.
+`action` is `restart`, `adopt` (a plain-terminal seat) or `skip`, with `reason` (a sentence) and `reason_code`: `busy`, `background`, `question`, `permission`, `recent_activity`, `runner`, `self`, `excluded`, `fleet`, `paused`, `protected`, `up_to_date`, `no_target` and `not_claude_code` (auto-restart only), `not_running`, `no_machine`, `offline`, `not_found`, `not_allowed` (the machine may not restart this seat), `max_seats`, `refused`; and after the stop, `not_restarted` (the machine could not start it again, twice: `reason` has the command that resumes it by hand, and its row is ended) or `not_registered`. `launch` (names, never values) is there for a seat its machine looked at. An agent older than 0.14 gives `refused`, saying to update it.
 
 ### HTTP: adopt
 

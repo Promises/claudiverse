@@ -64,7 +64,9 @@ App-only (context `app` or `super`; `api` gets 403, or a channel error reply):
 
 | Where | Operation |
 | --- | --- |
-| `POST /api/notify/send` | `force: true` (message into a busy seat). Refused before the session is looked up. |
+| `POST /api/notify/send` | `force: true` (message into a busy seat) and `interrupt: true` (end the seat's turn, then run the message). Refused before the session is looked up. |
+| `DELETE /api/notify/held/:message_id`, `POST /api/notify/held/:message_id/now` | cancel a held Send, or send it now with interrupt. 403 `held messages are app-only`. |
+| channel `send_message` | `force: true` and `interrupt: true`, as above; the reply is `{:error, %{reason: "only the operator's app may force a send or interrupt a seat"}}`. |
 | `POST /api/sessions/:id/permission_mode` | set a seat's permission mode |
 | `POST /api/sessions/:id/access` | set a seat's access level |
 | `POST /api/sessions/:id/notify` | seat paging switch |
@@ -72,6 +74,8 @@ App-only (context `app` or `super`; `api` gets 403, or a channel error reply):
 | `POST /api/sessions/:id/files` | send a file to a seat |
 | `POST /api/sessions/:id/stop`, `POST /api/sessions/:id/resume` | stop or resume a seat on a host |
 | `POST /api/profiles/:id/start`, `.../restart`, `.../stop` | start, restart, stop a profile's seat |
+| `PUT /api/settings` | the operator's own settings: auto-restart of outdated idle seats |
+| `PATCH /api/fleets/:fleet` | pause a fleet; its auto-restart override |
 | `GET /api/sessions/:id/adopt_preview`, `POST /api/sessions/:id/adopt` | adopt a seat into a profile |
 | `POST /api/hosts/:host/spawn` | start a seat on a host |
 | `POST /api/join_codes` | make a one-time join code for a new machine |

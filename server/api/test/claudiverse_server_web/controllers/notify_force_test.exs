@@ -46,9 +46,10 @@ defmodule ClaudiverseServerWeb.NotifyForceTest do
     refute_receive {:forward_to_sidecar, "remote_input", _}, 300
   end
 
-  test "force with the app token delivers to a busy seat", ctx do
+  test "force with the app token reaches a busy seat: held for its cancel window, then delivered", ctx do
     r = send_as(ctx.app, %{session_id: ctx.session.id, content: "pushed", force: true})
-    assert %{"status" => "delivered"} = json_response(r, 200)
+    assert %{"status" => "held"} = json_response(r, 200)
+    Room.mirror_messages(ctx.session.id, [%{"type" => "idle"}])
     assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "pushed"}}
   end
 
@@ -59,11 +60,42 @@ defmodule ClaudiverseServerWeb.NotifyForceTest do
     assert error =~ "/model was not delivered"
     refute_receive {:forward_to_sidecar, "remote_input", _}, 200
 
-    assert %{"status" => "delivered"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "/compact", force: true}) |> json_response(200)
-    assert %{"status" => "delivered"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "see a/b /model", force: true}) |> json_response(200)
+    # Not refused: held, as any Send to a busy seat.
+    assert %{"status" => "held"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "/compact", force: true}) |> json_response(200)
+    assert %{"status" => "held"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "see a/b /model", force: true}) |> json_response(200)
 
     ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.289 (Claude Code) [claudiverse]"))
-    assert %{"status" => "delivered"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "/model opus", force: true}) |> json_response(200)
+    assert %{"status" => "held"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "/model opus", force: true}) |> json_response(200)
+  end
+
+  test "interrupt with the shared api token is 403 and delivers nothing", ctx do
+    for interrupt <- [true, "true"] do
+      r = send_as(ctx.api, %{session_id: ctx.session.id, content: "stop and do this", interrupt: interrupt})
+      assert json_response(r, 403) == %{"error" => "interrupt is app-only"}
+    end
+
+    refute_receive {:forward_to_sidecar, "remote_input", _}, 300
+  end
+
+  test "an app's send is given a fresh message_id; interrupt implies force and reaches a sidecar as the text", ctx do
+    # Held (the seat is busy), with its id.
+    r1 = send_as(ctx.app, %{session_id: ctx.session.id, content: "pushed", force: true}) |> json_response(200)
+    assert %{"status" => "held", "message_id" => id1} = r1
+    assert id1 =~ ~r/\A[A-Za-z0-9_-]{16}\z/
+
+    # The seat is busy and no force is given: interrupt alone delivers, the held one ahead of it.
+    r2 = send_as(ctx.app, %{session_id: ctx.session.id, content: "now", interrupt: true}) |> json_response(200)
+    assert %{"status" => "delivered", "message_id" => id2} = r2
+    assert id2 != id1
+
+    assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "pushed"}}
+    assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "now"}}
+  end
+
+  test "a send that is not delivered carries no message_id", ctx do
+    r = send_as(ctx.app, %{session_id: ctx.session.id, content: "x"}) |> json_response(200)
+    assert r["status"] == "busy"
+    refute Map.has_key?(r, "message_id")
   end
 
   test "the app token without force still respects busy", ctx do

@@ -69,19 +69,50 @@ defmodule ClaudiverseServerWeb.NotifyController do
   # POST /api/notify/send  %{"session_id" => id, "content" => text}
   # Reject-busy: delivers only if the target agent is idle; else returns busy+hint
   # so the caller holds it and re-decides on the target's next idle.
-  # POST /api/notify/send  %{"session_id" => id, "content" => text, "force" => bool}
+  # POST /api/notify/send  %{"session_id" => id, "content" => text, "force" => bool, "interrupt" => bool}
   #
-  # `force: true` delivers to a busy seat. 🔴 APP-ONLY: every seat carries the
-  # shared "api" token, so honouring force for it would let any seat push into
-  # any other mid-turn. Refused with 403 before the session is even looked up —
-  # a refusal must never be readable as "busy".
+  # `force: true` delivers to a busy seat. `interrupt: true` (implies force)
+  # asks the seat to end its current turn and then run the prompt: the mod
+  # (claudiverse-seat 0.12.0) does that; any other seat takes it as a force.
+  # 🔴 BOTH APP-ONLY: every seat carries the shared "api" token, so honouring
+  # them for it would let any seat push into, or stop, any other mid-turn.
+  # Refused with 403 before the session is even looked up — a refusal must
+  # never be readable as "busy".
+  #
+  # An app's send is given a `message_id`, returned with "delivered" and
+  # carried by the seat's inbox item, so the app can match it to the seat's
+  # prompt_queue row (its Outbox).
+  #
+  # A retry is not a new message: a send repeating one of the last 120 s (the
+  # same `client_send_id`, else the same text) is answered with that one's
+  # status and message_id, and nothing is sent again (Room: app_send).
+  #
+  # An app's force send (not interrupt) to a busy seat is HELD for its cancel
+  # window: {status: "held", message_id, deliver_at}. It goes out when the
+  # seat goes idle or at deliver_at, whichever is first (Room.queue_message/3);
+  # DELETE /api/notify/held/:id takes it back, POST .../now sends it at once.
   def send(conn, params) do
-    force = params["force"] in [true, "true"]
+    interrupt = params["interrupt"] in [true, "true"]
+    force = interrupt or params["force"] in [true, "true"]
+    app = Accounts.app_powers?(conn.assigns[:token_context])
 
-    if force and not Accounts.app_powers?(conn.assigns[:token_context]) do
-      conn |> put_status(:forbidden) |> json(%{error: "force is app-only"})
-    else
-      deliver_send(conn, params, if(force, do: &Room.force_message/2, else: &Room.send_message/2))
+    cond do
+      force and not app ->
+        conn |> put_status(:forbidden) |> json(%{error: "#{if interrupt, do: "interrupt", else: "force"} is app-only"})
+
+      app ->
+        meta = %{id: Room.message_id(), interrupt: interrupt, client_send_id: client_send_id(params)}
+        deliver =
+          cond do
+            interrupt -> &Room.force_message(&1, &2, meta)
+            force -> &Room.queue_message(&1, &2, meta)
+            true -> &Room.send_message(&1, &2, meta)
+          end
+
+        deliver_send(conn, params, deliver, meta.id)
+
+      true ->
+        deliver_send(conn, params, &Room.send_message/2, nil)
     end
   end
 
@@ -120,7 +151,7 @@ defmodule ClaudiverseServerWeb.NotifyController do
 
   defp slash_refusal(_session, _content), do: nil
 
-  defp deliver_send(conn, params, deliver) do
+  defp deliver_send(conn, params, deliver, message_id) do
     user = conn.assigns.current_user
     content = Map.get(params, "content", "")
 
@@ -137,11 +168,7 @@ defmodule ClaudiverseServerWeb.NotifyController do
             %{status: "refused", error: refusal}
 
           true ->
-            case deliver.(session.id, content) do
-              :delivered -> %{status: "delivered"}
-              {:busy, hint} -> %{status: "busy", hint: hint}
-              {:error, _} -> %{status: "error", error: "not connected"}
-            end
+            send_reply(deliver.(session.id, content), message_id)
         end
 
       json(conn, result)
@@ -149,6 +176,49 @@ defmodule ClaudiverseServerWeb.NotifyController do
       _ -> conn |> put_status(:not_found) |> json(%{error: "session not found"})
     end
   end
+
+  # A retry of a recent app send (Room: app_send) is answered as that send.
+  defp send_reply({:duplicate, id, reply}, _message_id), do: send_reply(reply, id)
+  defp send_reply(:delivered, message_id) when is_binary(message_id), do: %{status: "delivered", message_id: message_id}
+  defp send_reply(:delivered, _), do: %{status: "delivered"}
+  defp send_reply({:held, item}, message_id), do: %{status: "held", message_id: message_id, deliver_at: item["deliver_at"]}
+  defp send_reply({:busy, hint}, _), do: %{status: "busy", hint: hint}
+  defp send_reply({:error, _}, _), do: %{status: "error", error: "not connected"}
+
+  # An app's own id for one send (its retries carry the same), or nil.
+  def client_send_id(%{"client_send_id" => id}) when is_binary(id) and byte_size(id) in 1..128, do: id
+  def client_send_id(_params), do: nil
+
+  # DELETE /api/notify/held/:message_id — take back an app's held Send.
+  # {status: "cancelled"} (never delivered; again if asked twice), {status:
+  # "too_late"} (it went out), 404 for an id that is not one of the user's.
+  # App-only, like the send that held it.
+  def cancel_held(conn, %{"message_id" => id}), do: on_held(conn, id, &Room.cancel_held/2)
+
+  # POST /api/notify/held/:message_id/now — send a held message at once,
+  # with interrupt (the seat ends its turn, then runs it); the messages held
+  # before it go out ahead of it. {status: "delivered", message_id}, or as
+  # for a cancel: "too_late", "cancelled", 404.
+  def held_now(conn, %{"message_id" => id}), do: on_held(conn, id, &Room.held_now/2)
+
+  defp on_held(conn, id, act) do
+    user_id = conn.assigns.current_user.id
+
+    with true <- Accounts.app_powers?(conn.assigns[:token_context]) || :forbidden,
+         %{} = row <- ClaudiverseServer.HeldMessages.get_for_user(user_id, id) || :not_found,
+         # A Room starting (after a server restart) holds its rows again first.
+         {:ok, _} <- ClaudiverseServer.Sessions.Supervisor.start_room(row.session_id, owner_id: user_id),
+         result when result != :unknown <- act.(row.session_id, id) do
+      json(conn, held_reply(result, id))
+    else
+      :forbidden -> conn |> put_status(:forbidden) |> json(%{error: "held messages are app-only"})
+      _ -> conn |> put_status(:not_found) |> json(%{error: "no such held message"})
+    end
+  end
+
+  defp held_reply(:delivered, id), do: %{status: "delivered", message_id: id}
+  defp held_reply(:cancelled, _id), do: %{status: "cancelled"}
+  defp held_reply(:too_late, _id), do: %{status: "too_late"}
 
   # POST /api/notify/report  %{"self" => worker_title, "text" => text}
   # A worker pushes a discrete report UP to whoever watches it (the orchestrator).

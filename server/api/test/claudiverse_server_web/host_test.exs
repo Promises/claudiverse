@@ -134,6 +134,33 @@ defmodule ClaudiverseServerWeb.HostTest do
     assert %{model: "claude-haiku-4-5"} = ClaudiverseServer.Repo.reload!(bare)
   end
 
+  test "spawn passes runtime pi and its write folders on; the machine's runtimes are listed", ctx do
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write"], "runtimes" => ["claude", "pi", "bogus"]})
+    hosts = as(ctx.app) |> get("/api/hosts") |> json_response(200) |> Map.fetch!("hosts")
+    assert %{"spawn" => %{"runtimes" => ["claude", "pi"]}} = Enum.find(hosts, &(&1["name"] == "m5"))
+    as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/projects/a", title: "panic", runtime: "pi", write: ["/srv/projects/a/out"]})
+    |> json_response(202)
+    assert_push "request", %{"op" => "spawn", "args" => %{"runtime" => "pi", "write" => ["/srv/projects/a/out"]}}
+  end
+
+  test "spawn refuses a bad runtime or write list, and runtime pi from an agent that can't start one", ctx do
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write"], "runtimes" => ["claude", "pi"]})
+    for body <- [%{path: "/srv/projects/a", runtime: "gpt"}, %{path: "/srv/projects/a", runtime: "pi", write: []},
+                 %{path: "/srv/projects/a", runtime: "pi", write: "/srv"}, %{path: "/srv/projects/a", runtime: "pi", write: [7]},
+                 %{path: "/srv/projects/a", runtime: "pi", write: List.duplicate("/srv/projects/a", 9)}] do
+      assert as(ctx.app) |> post("/api/hosts/m5/spawn", body) |> json_response(400), inspect(body)
+    end
+
+    refute_push "request", _
+
+    {:ok, m1} = Accounts.create_host_token(ctx.user, "m1")
+    {:ok, socket} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => m1})
+    {:ok, _, _} = subscribe_and_join(socket, HostChannel, "host:m1", %{"roots" => ["/srv"], "version" => "0.16.0", "spawn" => @spawn})
+    assert %{"error" => error} = as(ctx.app) |> post("/api/hosts/m1/spawn", %{path: "/srv/a", runtime: "pi"}) |> json_response(409)
+    assert error =~ "runtime"
+    refute_push "request", _
+  end
+
   test "spawn refuses a bad model or pooling, and a model the machine's agent can't apply", ctx do
     agent_offering!(ctx)
 

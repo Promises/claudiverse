@@ -12,7 +12,10 @@ defmodule ClaudiverseServerWeb.UserSocket do
       {:ok, user, context} ->
         # The address this socket comes from: a host agent's says where its
         # machine is, and a seat's which machine it runs on (Hosts.host_at/2).
-        peer = ClaudiverseServer.Hosts.peer_ip(get_in(connect_info, [:peer_data, :address]))
+        # Behind the blue/green proxy, the address it forwards (ClientIp).
+        forwarded = for {"x-forwarded-for", v} <- connect_info[:x_headers] || [], do: v
+        address = ClaudiverseServerWeb.ClientIp.from(get_in(connect_info, [:peer_data, :address]), forwarded)
+        peer = ClaudiverseServer.Hosts.peer_ip(address)
         {:ok, socket |> assign(:current_user, user) |> assign(:token_context, context) |> assign(:peer_ip, peer)}
 
       {:error, _} ->

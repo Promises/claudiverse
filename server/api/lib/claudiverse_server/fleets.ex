@@ -1,8 +1,9 @@
 defmodule ClaudiverseServer.Fleets do
   @moduledoc """
-  What the operator sets per fleet (`fleet_settings`): `paused`. A paused
-  fleet is left out of a bulk restart unless asked (Restarts). A fleet with
-  no row is not paused.
+  What the operator sets per fleet (`fleet_settings`): `paused`, and an
+  override of the auto-restart setting (AutoRestart). A paused fleet is left
+  out of a bulk restart unless asked (Restarts), and of every auto-restart. A
+  fleet with no row is not paused and has no override.
   """
   import Ecto.Query
 
@@ -15,6 +16,9 @@ defmodule ClaudiverseServer.Fleets do
     schema "fleet_settings" do
       field :fleet, :string
       field :paused, :boolean, default: false
+      # Its override of the user's auto-restart setting (AutoRestart); nil = the user's.
+      field :auto_restart_enabled, :boolean
+      field :auto_restart_min_idle_s, :integer
       belongs_to :user, ClaudiverseServer.Accounts.User
       timestamps()
     end

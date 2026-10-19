@@ -17,9 +17,19 @@ defmodule ClaudiverseServer.Restarts do
     by default (`exclude_paused`), the `exclude_session_ids`;
   - a protected seat (its profile's `protected`) only when named in
     `session_ids`, or for one seat with `confirm_protected`;
-  - `only_outdated`: its client version is not the version it would get;
+  - `only_outdated`: its Claude Code version is not the version it would get,
+    or its mod's version is not the one its machine's runtime has (a seat
+    reporting no mod version where the runtime has one is outdated: a restart
+    moves it onto a versioned mod);
   - its room idle, no agent working, no background task running, no
-    permission prompt or AskUserQuestion open, nothing for 60 s.
+    permission prompt or AskUserQuestion open, nothing for 60 s (or
+    `min_idle_s`, if longer).
+
+  AutoRestart.Job plans with `:auto` as well: a seat whose target version
+  its machine does not report is then left alone (it cannot be known to be
+  outdated, and would be restarted again and again), and so is a seat that
+  is not a Claude Code seat (its client version without "(Claude Code)", as
+  a pi seat's): its machine cannot restart it.
 
   A seat that fails a check is skipped with its reason, never queued.
 
@@ -31,6 +41,8 @@ defmodule ClaudiverseServer.Restarts do
   started|restarted|adopted|skipped|failed, reason, reason_code, old_version,
   new_version, new_session_id, killed, note}`, and for a bulk
   "restart_batch" `{batch_id, host, state: started|done, total, counts}`.
+  Both carry `origin`: "manual" (the app's button, the API) or "auto"
+  (AutoRestart.Job).
   """
   require Logger
 
@@ -46,6 +58,8 @@ defmodule ClaudiverseServer.Restarts do
   # The machine's refusals made before it stops anything.
   @before_stop ~w(busy limit runner not_found several process_changed not_allowed bad_request outside_roots)
   @version ~r/\d+\.\d+\.\d+/
+  # claudiverse-seat 0.12.1+ registers "2.1.300 (Claude Code) [claudiverse-mod 0.12.1]".
+  @mod_version ~r/\[claudiverse-mod (\d+\.\d+\.\d+)/
 
   # --- the plan -----------------------------------------------------------------------
 
@@ -81,6 +95,8 @@ defmodule ClaudiverseServer.Restarts do
       exclude_fleets: list(opts["exclude_fleets"]) || [],
       exclude_paused: opts["exclude_paused"] != false,
       only_outdated: opts["only_outdated"] == true,
+      auto: opts[:auto] == true,
+      min_idle_s: max(int(opts["min_idle_s"]) || @min_idle_s, @min_idle_s),
       caller: int(opts["caller"]),
       include_self: opts["include_self"] == true,
       confirm_protected: opts["confirm_protected"] == true,
@@ -92,7 +108,8 @@ defmodule ClaudiverseServer.Restarts do
     base = %{
       session_id: s.id, title: s.title, host: s.host, fleet: s.fleet, origin: s.origin,
       protected: s.profile_id != nil and MapSet.member?(ctx.protected, s.profile_id),
-      client_version: version(s.client_version), target_version: target_version(s, ctx), launch: nil
+      client_version: version(s.client_version), target_version: target_version(s, ctx),
+      mod_version: mod_version(s.client_version), target_mod_version: target_mod_version(s, ctx), launch: nil
     }
 
     case server_check(s, base, ctx) do
@@ -122,13 +139,28 @@ defmodule ClaudiverseServer.Restarts do
         {"paused", "#{s.title}'s fleet #{s.fleet} is paused"}
       base.protected and not named? and not (ctx.single and ctx.confirm_protected) ->
         {"protected", "#{s.title} is protected; name it, or confirm"}
-      ctx.only_outdated and base.client_version != nil and base.client_version == base.target_version ->
-        {"up_to_date", "#{s.title} already runs #{base.client_version}"}
-      true -> idle_check(s, room, ctx.now)
+      # Its machine restarts Claude Code seats only (a pi seat, the panic seat, is not one).
+      ctx.auto and not claude_code?(s.client_version) ->
+        {"not_claude_code", "#{s.title} is not a Claude Code seat (#{s.client_version || "no version reported"})"}
+      ctx.auto and base.target_version == nil ->
+        {"no_target", "#{s.host} does not say which version a restarted seat gets"}
+      ctx.only_outdated and not outdated?(base) ->
+        {"up_to_date", "#{s.title} already runs #{base.client_version}#{if base.mod_version, do: " with mod #{base.mod_version}"}"}
+      true -> idle_check(s, room, ctx.now, ctx.min_idle_s)
     end
   end
 
-  defp idle_check(s, room, now) do
+  defp claude_code?(v), do: is_binary(v) and String.contains?(v, "(Claude Code)")
+
+  # A seat with no version, or a machine that names no target, is not known
+  # to be current (as before the mod check). The mod counts only where the
+  # machine names its runtime's mod version.
+  defp outdated?(base) do
+    base.client_version == nil or base.client_version != base.target_version or
+      (base.target_mod_version != nil and base.mod_version != base.target_mod_version)
+  end
+
+  defp idle_check(s, room, now, min_idle_s) do
     idle_for = if s.last_activity_at, do: NaiveDateTime.diff(now, s.last_activity_at), else: nil
 
     cond do
@@ -138,7 +170,7 @@ defmodule ClaudiverseServer.Restarts do
       (room[:background_running] || 0) > 0 -> {"background", "#{s.title} has #{room[:background_running]} background task(s) running"}
       Room.get_pending_permissions(s.id) != [] -> {"permission", "#{s.title} is waiting on a permission prompt"}
       open_question?(Room.get_replay_buffer(s.id)) -> {"question", "#{s.title} is waiting on a question"}
-      idle_for != nil and idle_for < @min_idle_s -> {"recent_activity", "#{s.title} did something #{idle_for} s ago; it restarts after #{@min_idle_s} s idle"}
+      idle_for != nil and idle_for < min_idle_s -> {"recent_activity", "#{s.title} did something #{idle_for} s ago; it restarts after #{min_idle_s} s idle"}
       true -> :ok
     end
   end
@@ -181,7 +213,7 @@ defmodule ClaudiverseServer.Restarts do
     end
   end
 
-  defp refusal_code(code) when code in ["busy", "runner", "not_found", "not_restarted"], do: code
+  defp refusal_code(code) when code in ["busy", "runner", "not_found", "not_allowed", "not_restarted"], do: code
   # A restart is never paced, so its only limit is max_seats: it could not
   # start again, and the machine says so before stopping anything.
   defp refusal_code("limit"), do: "max_seats"
@@ -211,6 +243,21 @@ defmodule ClaudiverseServer.Restarts do
     version(spawn[:version])
   end
 
+  # The mod's version the runtime a restarted seat gets has (host agent 0.16.0:
+  # runtimes [{name, version, mod_version}], the runtime named in spawn).
+  defp target_mod_version(s, ctx) do
+    meta = ctx.online[s.host] || %{}
+    runtime = (meta[:spawn] || %{})[:runtime]
+
+    case Enum.find(meta[:runtimes] || [], &(&1[:name] == runtime)) do
+      %{mod_version: v} -> version(v)
+      _ -> nil
+    end
+  end
+
+  defp mod_version(v) when is_binary(v), do: with([_, m] <- Regex.run(@mod_version, v), do: m, else: (_ -> nil))
+  defp mod_version(_), do: nil
+
   defp version(nil), do: nil
   defp version(v) when is_binary(v), do: with([m] <- Regex.run(@version, v), do: m, else: (_ -> nil))
   defp version(_), do: nil
@@ -220,33 +267,40 @@ defmodule ClaudiverseServer.Restarts do
   @doc "Restart one planned seat (its entry from `plan/4`) in the background; returns its restart_id."
   def start_one(user_id, entry) do
     id = new_id()
-    Task.Supervisor.start_child(ClaudiverseServer.Tasks, fn -> run_one(user_id, entry, id, nil) end)
+    Task.Supervisor.start_child(ClaudiverseServer.Tasks, fn -> run_one(user_id, entry, id, nil, "manual") end)
     id
   end
 
   @doc "Restart the planned seats one at a time in the background; returns the batch_id."
   def start_batch(user_id, entries, host) do
     batch = new_id()
-
-    Task.Supervisor.start_child(ClaudiverseServer.Tasks, fn ->
-      todo = Enum.reject(entries, &(&1.action == "skip"))
-      announce(user_id, "restart_batch", %{batch_id: batch, host: host, state: "started", total: length(entries), counts: counts([])})
-
-      for e <- entries, e.action == "skip" do
-        announce(user_id, "seat_restart", event(e, new_id(), batch, %{outcome: "skipped"}))
-      end
-
-      outcomes = Enum.map(todo, &run_one(user_id, &1, new_id(), batch))
-      skipped = for e <- entries, e.action == "skip", do: "skipped"
-      announce(user_id, "restart_batch", %{batch_id: batch, host: host, state: "done", total: length(entries), counts: counts(outcomes ++ skipped)})
-    end)
-
+    Task.Supervisor.start_child(ClaudiverseServer.Tasks, fn -> run_batch(user_id, entries, host, "manual", batch) end)
     batch
   end
 
-  defp run_one(user_id, entry, id, batch) do
+  @doc """
+  Restart the planned seats one at a time, here, announcing each as
+  `start_batch/3` does, with `origin` ("manual" | "auto"). Returns each
+  restarted seat's `%{session_id, outcome, reason_code}`.
+  """
+  def run_batch(user_id, entries, host, origin, batch \\ new_id()) do
+    todo = Enum.reject(entries, &(&1.action == "skip"))
+    announce(user_id, "restart_batch", %{batch_id: batch, host: host, state: "started", total: length(entries), counts: counts([]), origin: origin})
+
+    for e <- entries, e.action == "skip" do
+      announce(user_id, "seat_restart", event(e, new_id(), batch, %{outcome: "skipped", origin: origin}))
+    end
+
+    results = Enum.map(todo, &run_one(user_id, &1, new_id(), batch, origin))
+    skipped = for e <- entries, e.action == "skip", do: "skipped"
+    announce(user_id, "restart_batch", %{batch_id: batch, host: host, state: "done", total: length(entries),
+                                        counts: counts(Enum.map(results, & &1.outcome) ++ skipped), origin: origin})
+    results
+  end
+
+  defp run_one(user_id, entry, id, batch, origin) do
     s = Sessions.get_session(entry.session_id)
-    announce(user_id, "seat_restart", event(entry, id, batch, %{outcome: "started"}))
+    announce(user_id, "seat_restart", event(entry, id, batch, %{outcome: "started", origin: origin}))
     since = NaiveDateTime.utc_now() |> NaiveDateTime.add(-1)
 
     {outcome, extra} =
@@ -287,9 +341,9 @@ defmodule ClaudiverseServer.Restarts do
         {:error, reason} -> {"failed", %{reason: "#{entry.host}: #{reason}", reason_code: to_string(reason)}}
       end
 
-    announce(user_id, "seat_restart", event(entry, id, batch, Map.put(extra, :outcome, outcome)))
-    Logger.info("[restarts] #{entry.title} on #{entry.host}: #{outcome}#{if extra[:reason], do: " (#{extra[:reason]})"}")
-    outcome
+    announce(user_id, "seat_restart", event(entry, id, batch, Map.merge(extra, %{outcome: outcome, origin: origin})))
+    Logger.info("[restarts] #{origin}: #{entry.title} on #{entry.host}: #{outcome}#{if extra[:reason], do: " (#{extra[:reason]})"}")
+    %{session_id: entry.session_id, outcome: outcome, reason_code: extra[:reason_code]}
   end
 
   # The row the restarted seat registered: a mod seat re-registers on its own

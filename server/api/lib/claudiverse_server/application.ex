@@ -7,6 +7,9 @@ defmodule ClaudiverseServer.Application do
 
   @impl true
   def start(_type, _args) do
+    # {:live, child}: live-only work (ClaudiverseServer.Active). Started in
+    # place when this copy runs alone; with two copies (blue/green), only on
+    # the copy holding the lease.
     children = [
       ClaudiverseServerWeb.Telemetry,
       ClaudiverseServer.Repo,
@@ -21,9 +24,9 @@ defmodule ClaudiverseServer.Application do
       {Registry, keys: :unique, name: ClaudiverseServer.Sessions.Registry},
       ClaudiverseServer.Sessions.Supervisor,
       # Stops "running" rows nothing can stop any more (no Room, long idle).
-      ClaudiverseServer.Sessions.ZombieSweep,
-      ClaudiverseServer.Notifications.Router,
-      ClaudiverseServer.Knowledge.Custodian,
+      {:live, ClaudiverseServer.Sessions.ZombieSweep},
+      {:live, ClaudiverseServer.Notifications.Router},
+      {:live, ClaudiverseServer.Knowledge.Custodian},
       # Serialises Anthropic token refresh per account. Not an optimisation:
       # concurrent refreshes can leave one caller holding a superseded token,
       # and the failure is silent (both get HTTP 200) until a later 401.
@@ -31,8 +34,8 @@ defmodule ClaudiverseServer.Application do
       # Slow background read of each account's usage. Also the only way a rate
       # limit gets noticed without a client patch: seats run stock and cannot
       # report a 429 themselves.
-      ClaudiverseServer.AnthropicAuths.UsagePoller,
-      ClaudiverseServer.AnthropicAuths.UsageDaily,
+      {:live, ClaudiverseServer.AnthropicAuths.UsagePoller},
+      {:live, ClaudiverseServer.AnthropicAuths.UsageDaily},
       # The API proxy (ClaudiverseServerWeb.ProxyPlug): its upstream client and
       # one observer per Claude session it carries.
       {Finch, name: ClaudiverseServer.Proxy.Finch, pools: %{default: [size: 64, conn_max_idle_time: 60_000]}},
@@ -53,15 +56,19 @@ defmodule ClaudiverseServer.Application do
       ClaudiverseServer.Setup,
       ClaudiverseServer.Runners,
       # Scheduled prompts: fires due schedules every 30 s, and first at boot.
-      ClaudiverseServer.Schedules.Scheduler,
+      {:live, ClaudiverseServer.Schedules.Scheduler},
       # A seat whose turn died on an empty pool or a restart gets one
       # "continue" when the server can serve it again (AutoResume).
-      ClaudiverseServer.AutoResume.Server,
+      {:live, ClaudiverseServer.AutoResume.Server},
       # Reads GitHub for the gh: titles seats watch (GitHub.Poller).
-      ClaudiverseServer.GitHub.Poller,
+      {:live, ClaudiverseServer.GitHub.Poller},
+      # Restarts outdated idle seats where the operator turned it on (AutoRestart.Job).
+      {:live, ClaudiverseServer.AutoRestart.Job},
     ] ++ ClaudiverseServer.Hosts.child_specs() ++ [
       ClaudiverseServerWeb.Endpoint
     ]
+
+    children = arrange(children, ClaudiverseServer.Active.node_name())
 
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options
@@ -90,6 +97,19 @@ defmodule ClaudiverseServer.Application do
   def config_change(changed, _new, removed) do
     ClaudiverseServerWeb.Endpoint.config_change(changed, removed)
     :ok
+  end
+
+  # Alone (no CLAUDIVERSE_NODE): every child in place, as it always was. One of
+  # two copies: the live-only children go to ClaudiverseServer.Active, which
+  # starts them when this copy takes the lease. It is placed before the
+  # Endpoint, after everything they use, so a copy that is the holder at boot
+  # runs them before it takes traffic.
+  defp arrange(children, nil), do: Enum.map(children, fn {:live, c} -> c; c -> c end)
+
+  defp arrange(children, node) do
+    live = for {:live, c} <- children, do: c
+    {shared, [endpoint]} = children |> Enum.reject(&match?({:live, _}, &1)) |> Enum.split(-1)
+    shared ++ [{ClaudiverseServer.Active, node: node, children: live}, endpoint]
   end
 
   defp skip_migrations?() do

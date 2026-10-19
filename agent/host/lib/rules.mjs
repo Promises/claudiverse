@@ -106,7 +106,9 @@ export function defaultTitle(dir) {
 }
 
 // Validate a spawn request; returns the normalised arguments or throws.
-export async function checkSpawn(args, roots, ms) {
+// `piOffered`: this machine's config has a `pi` section (piRuntime), so an app
+// may ask for runtime "pi".
+export async function checkSpawn(args, roots, ms, piOffered = false) {
   const mode = args?.mode ?? "auto";
   if (!MODES.includes(mode)) throw new Refusal("bad_request", `mode must be one of ${MODES.join(", ")}`);
   if (typeof args?.path !== "string" || !args.path) throw new Refusal("bad_request", "path is required");
@@ -126,8 +128,28 @@ export async function checkSpawn(args, roots, ms) {
   const pooled = args.pooled ?? null;
   if (pooled !== null && typeof pooled !== "boolean") throw new Refusal("bad_request", "pooled must be true or false");
 
+  // runtime "pi": the panic seat (cv-spawn --runtime pi) on this machine's own
+  // pi model, its writes limited to `write` (folders inside the roots; default
+  // the seat's folder). Nothing Claude-only applies to it.
+  const runtime = args.runtime == null || args.runtime === "" ? null : args.runtime;
+  if (runtime !== null && !["claude", "pi"].includes(runtime)) throw new Refusal("bad_request", "runtime must be claude or pi");
+  if (runtime === "pi" && !piOffered) throw new Refusal("not_allowed", "this machine does not offer pi seats (no pi section in its config)");
+  const pi = runtime === "pi";
+  if (args.write != null && !pi) throw new Refusal("bad_request", "write is for runtime pi");
+  if (pi) {
+    if (mode !== "auto") throw new Refusal("bad_request", "a pi seat has no permission modes; its limit is write");
+    if (model !== null) throw new Refusal("bad_request", "a pi seat runs this machine's pi model; model cannot be chosen");
+    if (pooled !== null) throw new Refusal("bad_request", "a pi seat uses no Anthropic account; pooled does not apply");
+  }
+  const write = args.write ?? null;
+  if (write !== null && !(Array.isArray(write) && write.length >= 1 && write.length <= MAX_WRITE && write.every((w) => typeof w === "string" && w)))
+    throw new Refusal("bad_request", `write must be a list of 1-${MAX_WRITE} folders`);
+
   const dir = await resolveInRoots(args.path, roots, ms);
-  return { dir, title: title ?? defaultTitle(dir), mode, prompt, model, pooled };
+  const writes = pi ? (write ? await Promise.all(write.map((w) => resolveInRoots(w, roots, ms))) : [dir]) : null;
+  // cv-spawn takes them as one colon-separated list.
+  if (writes?.some((w) => w.includes(":"))) throw new Refusal("bad_request", "a write folder's path cannot contain ':'");
+  return { dir, title: title ?? defaultTitle(dir), mode, prompt, model, pooled, runtime: pi ? "pi" : null, writes };
 }
 
 // Validate a resume request: a spawn (same folder, mode and title rules) plus
@@ -221,6 +243,8 @@ export async function removeRoot(config, dir, ms) {
 // path to run, a command line or an environment variable.
 
 const MODEL = /^[A-Za-z0-9._:\[\]-]{1,100}$/;
+const PI_MODEL = /^[A-Za-z0-9._:\/-]{1,200}$/; // "remote-ollama/orcarouter/Qwen3.8-27B-Uncensored:q8_0"
+const MAX_WRITE = 8;
 export const RUNTIME = /^[A-Za-z0-9.+_-]{1,64}$/; // "stock+mod"
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -229,7 +253,8 @@ export function machineChoices(cfg, catalog) {
   const modes = (Array.isArray(cfg.modes) ? cfg.modes : MODES).filter((m) => MODES.includes(m));
   const runtimes = Object.entries(cfg.runtimes || {})
     .filter(([n, r]) => RUNTIME.test(n) && typeof r?.bin === "string" && path.isAbsolute(r.bin))
-    .map(([name, r]) => ({ name, version: typeof r.version === "string" ? r.version : null }));
+    .map(([name, r]) => ({ name, version: typeof r.version === "string" ? r.version : null,
+      ...(typeof r.mod_version === "string" ? { mod_version: r.mod_version } : {}) }));
   const mcp = Object.keys(catalog?.mcpServers || {}).filter((n) => TITLE.test(n));
   return { modes, runtimes, mcp };
 }
@@ -262,9 +287,38 @@ export function spawnRuntime(cfg) {
 // pool-only runtime has no Claude login of its own: its seats always use the
 // server's pool. `runtime` and `version` (the Claude Code build it pins) say
 // what a plain seat, or a restarted one, runs here now.
-export function spawnChoices(rt, version = null) {
-  return { options: ["model", "pooled"], pool_only: rt?.poolOnly === true, pooled: rt?.pooled === true,
-           runtime: rt?.name ?? null, version: typeof version === "string" ? version : null };
+// `pi`: this machine offers pi seats too (runtime "pi" and `write`).
+export function spawnChoices(rt, version = null, pi = false) {
+  return { options: pi ? ["model", "pooled", "runtime", "write"] : ["model", "pooled"], pool_only: rt?.poolOnly === true,
+           pooled: rt?.pooled === true, runtime: rt?.name ?? null, version: typeof version === "string" ? version : null,
+           runtimes: pi ? ["claude", "pi"] : ["claude"] };
+}
+
+// This machine's pi seats, from its config's `pi` section, or null when it
+// offers none: the pi binary, the model it runs (a pi model id, e.g.
+// "remote-ollama/<model>"), the router that switches thinking on and off per
+// run (router_url, router_model; optional), and the fleet its seats join
+// (default "panic", whose seats are never auto-restarted). A malformed section
+// is a config error, not a silent "no pi".
+export function piRuntime(cfg) {
+  const p = cfg.pi;
+  if (p == null) return null;
+  if (typeof p.bin !== "string" || !path.isAbsolute(p.bin)) throw new Error("pi.bin must be an absolute path");
+  if (typeof p.model !== "string" || !PI_MODEL.test(p.model)) throw new Error("pi.model must be a pi model id");
+  if (p.router_url != null && !(typeof p.router_url === "string" && /^https?:\/\/[^\s]+$/.test(p.router_url))) throw new Error("pi.router_url must be an http(s) URL");
+  if (p.router_model != null && !(typeof p.router_model === "string" && PI_MODEL.test(p.router_model))) throw new Error("pi.router_model must be a model name");
+  if (p.fleet != null && !(typeof p.fleet === "string" && TITLE.test(p.fleet))) throw new Error("pi.fleet must be 1-64 of A-Z a-z 0-9 . _ -");
+  return { bin: p.bin, model: p.model, routerUrl: p.router_url ?? null, routerModel: p.router_model ?? null, fleet: p.fleet ?? "panic" };
+}
+
+// cv-spawn flags for a pi seat (checkSpawn's `writes`), and the environment
+// that carries its router settings to cv-spawn.
+export function piFlags(pi, { writes }) {
+  return ["--runtime", "pi", "--origin", "spawn", "--fleet", pi.fleet, "--model", pi.model, "--write", writes.join(":")];
+}
+export function piEnv(pi) {
+  return { ...(pi.routerUrl ? { CLAUDIVERSE_PI_ROUTER_URL: pi.routerUrl } : {}),
+           ...(pi.routerModel ? { CLAUDIVERSE_PI_ROUTER_MODEL: pi.routerModel } : {}) };
 }
 
 // cv-spawn's flags for a plain spawn on runtime `rt` (null: no spawn_runtime):

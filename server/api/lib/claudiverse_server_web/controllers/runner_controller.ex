@@ -10,13 +10,18 @@ defmodule ClaudiverseServerWeb.RunnerController do
   - `GET /api/fleets` — per fleet: its runner slots (with a derived status:
     the slot's state, or "missing" when its heartbeats stopped), its running
     seats, and its `members`: the profiles declaring the fleet, each
-    %{id, name, role, machine, status, seat} (status as Profiles derives it).
+    %{id, name, role, machine, status, seat} (status as Profiles derives it);
+    `paused`, its `auto_restart` override (%{enabled, min_idle_s}, either
+    null = the user's; null for none) and `auto_restart_effective`, what
+    applies to its seats (AutoRestart).
+  - `PATCH /api/fleets/:fleet` — app or super token: `paused` and/or
+    `auto_restart` (an override as above, or null to clear it).
   """
   use ClaudiverseServerWeb, :controller
 
   import Ecto.Query
 
-  alias ClaudiverseServer.{Profiles, Repo, Runners, Sessions}
+  alias ClaudiverseServer.{AutoRestart, Profiles, Repo, Runners, Sessions}
   alias ClaudiverseServer.Sessions.Session
 
   @name ~r/\A[A-Za-z0-9._-]{1,64}\z/
@@ -53,9 +58,12 @@ defmodule ClaudiverseServerWeb.RunnerController do
           do: Map.take(p, [:id, :name, :role, :machine, :status, :seat, :fleet])
 
     paused = ClaudiverseServer.Fleets.paused(user_id)
+    global = AutoRestart.get(user_id)
+    overrides = AutoRestart.fleet_overrides(user_id)
 
     fleets =
-      (Enum.map(runners, & &1.fleet) ++ Enum.map(seats, & &1.fleet) ++ Enum.map(members, & &1.fleet) ++ MapSet.to_list(paused))
+      (Enum.map(runners, & &1.fleet) ++ Enum.map(seats, & &1.fleet) ++ Enum.map(members, & &1.fleet) ++
+         MapSet.to_list(paused) ++ Map.keys(overrides))
       |> Enum.uniq()
       |> Enum.sort()
       |> Enum.map(fn fleet ->
@@ -63,6 +71,8 @@ defmodule ClaudiverseServerWeb.RunnerController do
           fleet: fleet,
           # A bulk restart leaves a paused fleet out by default (Restarts).
           paused: MapSet.member?(paused, fleet),
+          auto_restart: overrides[fleet],
+          auto_restart_effective: AutoRestart.effective(global, overrides, fleet),
           runners: for(r <- runners, r.fleet == fleet, do: r),
           seats: for(s <- seats, s.fleet == fleet, do: Map.delete(s, :fleet)),
           members: for(m <- members, m.fleet == fleet, do: Map.delete(m, :fleet))
@@ -72,20 +82,38 @@ defmodule ClaudiverseServerWeb.RunnerController do
     json(conn, %{fleets: fleets})
   end
 
-  @doc "PATCH /api/fleets/:fleet {paused}: app or super token. 200 {fleet, paused}."
+  @doc """
+  PATCH /api/fleets/:fleet {paused?, auto_restart?}: app or super token. 200
+  {fleet, paused, auto_restart, auto_restart_effective}, the fleet as it now is.
+  """
   def update_fleet(conn, %{"fleet" => fleet} = params) do
+    user_id = conn.assigns.current_user.id
+
     cond do
       not ClaudiverseServer.Accounts.app_powers?(conn.assigns[:token_context]) ->
-        conn |> put_status(:forbidden) |> json(%{error: "pausing a fleet is app-only"})
+        conn |> put_status(:forbidden) |> json(%{error: "changing a fleet is app-only"})
 
-      not is_boolean(params["paused"]) ->
+      not Regex.match?(@name, fleet) ->
+        conn |> put_status(:bad_request) |> json(%{error: "fleet must be 1-64 of A-Z a-z 0-9 . _ -"})
+
+      not Map.has_key?(params, "paused") and not Map.has_key?(params, "auto_restart") ->
+        conn |> put_status(:bad_request) |> json(%{error: "give paused or auto_restart"})
+
+      Map.has_key?(params, "paused") and not is_boolean(params["paused"]) ->
         conn |> put_status(:bad_request) |> json(%{error: "paused must be true or false"})
 
-      ClaudiverseServer.Fleets.set_paused(conn.assigns.current_user.id, fleet, params["paused"]) == :ok ->
-        json(conn, %{fleet: fleet, paused: params["paused"]})
-
       true ->
-        conn |> put_status(:bad_request) |> json(%{error: "fleet must be 1-64 of A-Z a-z 0-9 . _ -"})
+        # The override is checked before anything is written: a bad one changes nothing.
+        with :ok <- if(Map.has_key?(params, "auto_restart"), do: AutoRestart.put_fleet(user_id, fleet, params["auto_restart"]), else: :ok) do
+          if Map.has_key?(params, "paused"), do: :ok = ClaudiverseServer.Fleets.set_paused(user_id, fleet, params["paused"])
+          overrides = AutoRestart.fleet_overrides(user_id)
+
+          json(conn, %{fleet: fleet, paused: MapSet.member?(ClaudiverseServer.Fleets.paused(user_id), fleet),
+                       auto_restart: overrides[fleet],
+                       auto_restart_effective: AutoRestart.effective(AutoRestart.get(user_id), overrides, fleet)})
+        else
+          {:error, message} -> conn |> put_status(:bad_request) |> json(%{error: message})
+        end
     end
   end
 

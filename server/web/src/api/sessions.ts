@@ -1,8 +1,8 @@
 import type { Session } from "../lib/types";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:4000";
+export const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:4000";
 
-function authHeaders(): Record<string, string> {
+export function authHeaders(): Record<string, string> {
   const token = localStorage.getItem("token");
   return {
     "Content-Type": "application/json",

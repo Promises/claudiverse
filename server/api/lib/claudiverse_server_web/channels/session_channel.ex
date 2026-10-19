@@ -98,8 +98,35 @@ defmodule ClaudiverseServerWeb.SessionChannel do
 
   # --- Observer events (from React/Expo clients) ---
 
-  def handle_in("send_message", %{"content" => content}, %{assigns: %{role: "observer"}} = socket) do
-    {:reply, {:ok, send_result(Room.send_message(socket.assigns.session_id, content))}, socket}
+  # Reject-busy, unless `force` (into the seat's own queue, run when its turn
+  # ends) or `interrupt` (implies force: the seat ends its turn, then runs
+  # it), which, as on POST /api/notify/send, are the operator's apps' alone.
+  # An app's send is given a message_id, which the seat's prompt_queue names.
+  def handle_in("send_message", %{"content" => content} = params, %{assigns: %{role: "observer"}} = socket) do
+    interrupt = params["interrupt"] == true
+    force = interrupt or params["force"] == true
+    id = socket.assigns.session_id
+
+    cond do
+      not ClaudiverseServer.Accounts.app_powers?(socket.assigns[:token_context]) ->
+        if force,
+          do: {:reply, {:error, %{reason: "only the operator's app may force a send or interrupt a seat"}}, socket},
+          else: {:reply, {:ok, send_result(Room.send_message(id, content))}, socket}
+
+      true ->
+        meta = %{id: Room.message_id(), interrupt: interrupt,
+                 client_send_id: ClaudiverseServerWeb.NotifyController.client_send_id(params)}
+
+        result =
+          cond do
+            interrupt -> Room.force_message(id, content, meta)
+            force -> Room.queue_message(id, content, meta)
+            true -> Room.send_message(id, content, meta)
+          end
+
+        {result, message_id} = with {:duplicate, dup, reply} <- result, do: {reply, dup}, else: (r -> {r, meta.id})
+        {:reply, {:ok, result |> send_result() |> with_message_id(result, message_id)}, socket}
+    end
   end
 
   # Raw keystrokes into a patched seat's terminal can answer any dialog or run
@@ -157,7 +184,12 @@ defmodule ClaudiverseServerWeb.SessionChannel do
     {:noreply, socket}
   end
 
+  defp with_message_id(reply, :delivered, message_id), do: Map.put(reply, :message_id, message_id)
+  defp with_message_id(reply, {:held, _}, message_id), do: Map.put(reply, :message_id, message_id)
+  defp with_message_id(reply, _result, _message_id), do: reply
+
   defp send_result(:delivered), do: %{status: "delivered"}
+  defp send_result({:held, item}), do: %{status: "held", deliver_at: item["deliver_at"]}
   defp send_result({:busy, hint}), do: %{status: "busy", hint: hint}
   defp send_result({:error, _}), do: %{status: "error", error: "not connected"}
 
@@ -182,6 +214,10 @@ defmodule ClaudiverseServerWeb.SessionChannel do
       "busy_agents" => agent.busy_agents,
       # Shells, monitors, subagents and workflows in flight (claudiverse-seat 0.10.0).
       "background_tasks" => agent.background_tasks,
+      # The seat's own prompt queue, the apps' Outbox (claudiverse-seat 0.12.0).
+      "prompt_queue" => agent.prompt_queue,
+      # An app's Sends held in their cancel window (Room.queue_message/3).
+      "held" => agent.held,
       # Prompts asked before this viewer joined, so it can still answer them.
       "pending_permissions" => Room.get_pending_permissions(socket.assigns.session_id)
     })

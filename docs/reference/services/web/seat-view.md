@@ -38,15 +38,17 @@ sequenceDiagram
     Note over B: message list replaced by replay
     M->>R: mirrored messages
     R-->>B: message (appended unless uuid already seen)
-    B->>C: send_message {content}
-    C->>R: Room.send_message
-    alt seat idle
+    B->>C: send_message {content, force? | interrupt?}
+    C->>R: Room.send_message, or force_message with force/interrupt
+    alt seat idle, or force/interrupt
         R->>M: deliver prompt
-        R-->>C: delivered
+        R-->>C: delivered (+ message_id for an app sign-in)
     else seat busy
         R-->>C: busy + hint
     end
-    C-->>B: reply {status: "delivered" | "busy" | "error"} (ignored by the page)
+    C-->>B: reply {status: "delivered" | "busy" | "error"}
+    M->>R: prompt_queue {queue}
+    R-->>B: message (prompt_queue: the Outbox)
     B->>C: interrupt {}
     C->>R: Room.interrupt
 ```
@@ -55,13 +57,13 @@ sequenceDiagram
 
 | Event | Payload fields the page uses | Effect |
 |---|---|---|
-| `replay` | `messages`, `pending_permissions` (optional) | Replaces the whole message list with `messages`, and the pending permission list with `pending_permissions` (or `[]` if absent). |
-| `message` | one message object | Appended to the list, unless its `uuid` matches a message already in the list. |
+| `replay` | `messages`, `pending_permissions` (optional), `prompt_queue` (optional), `held` (optional) | Replaces the whole message list with `messages`, the pending permission list with `pending_permissions` (or `[]` if absent), the Outbox's queue with `prompt_queue` (or `[]`) and its held Sends with `held` (or `[]`). |
+| `message` | one message object | A `prompt_queue` row replaces the Outbox's queue, a `held_messages` row its held Sends; neither is added to the list. Anything else is appended to the list, unless its `uuid` matches a message already in the list. |
 | `permission_request` | a permission request | Appended to the pending permission list. |
 | `permission_resolved` | `request_id` | Removes that request from the pending list. |
 | `session_ended` | none | Sets `connected` to false. |
 
-The `replay` payload from the server carries more fields (`earlier_count`, `agent_messages`, `agents`, `busy_agents`, `background_tasks`); the web panel reads only the two listed above.
+The `replay` payload from the server carries more fields (`earlier_count`, `agent_messages`, `agents`, `busy_agents`, `background_tasks`); the web panel reads only the four listed above.
 
 De-duplication is by `uuid` only. A message without a `uuid` is always appended. Content is not used as a key because identical `stream_event` payloads legitimately recur many times in a turn, and de-duplicating on content would drop real data. The check exists as defence against a re-delivery the socket and channel fixes above did not prevent.
 
@@ -69,13 +71,13 @@ De-duplication is by `uuid` only. A message without a `uuid` is always appended.
 
 | Push | Payload | Sent by |
 |---|---|---|
-| `send_message` | `{"content": "<text>"}` | the composer's Send, the model picker, and the question card |
+| `send_message` | `{"content": "<text>"}`, plus `"force": true` (Send) or `"interrupt": true` (Send now) for an app sign-in | the composer's Send and Send now; the model picker and the question card send it without either |
 | `permission_response` | `{"request_id": "<id>", "decision": "allow" \| "deny"}` | the permission dialog |
 | `interrupt` | `{}` | the Stop button |
 
 In the web panel, Stop interrupts the current turn; it does not stop the seat (the apps' Stop ends the seat).
 
-All pushes go through the current channel reference; if there is no channel, the push is silently dropped. The page does not attach a reply handler to any push, so it never shows the server's `delivered` / `busy` answer.
+All pushes go through the current channel reference; if there is no channel, the push is silently dropped. The composer reads the reply to `send_message` (see Composer below); no other push has a reply handler.
 
 ### What the server does with them
 
@@ -83,7 +85,7 @@ From `server/api/lib/claudiverse_server_web/channels/session_channel.ex`:
 
 - Join. Host tokens are refused (`host tokens cannot join seats`). The `role` param defaults to `observer`. If the signed-in user does not own the session the join fails with `{reason: "not_found"}`. An observer join registers nothing with the room (only `sidecar` joins start the room and register the sidecar); it only schedules a replay.
 - Replay. Right after the join the server pushes `replay`: the earlier conversation of a resumed seat's previous rows, followed by the room's replay buffer, plus the agent data and `pending_permissions` (the prompts asked before you joined).
-- `send_message` (observer role only). The reply is `{status: "delivered"}`, `{status: "busy", hint: <text>}` or `{status: "error", error: "not connected"}`. This is reject-busy: the room accepts the prompt only while the seat is idle; otherwise nothing is delivered and the `hint` is the first 120 characters of the latest assistant text, or `in progress`.
+- `send_message` (observer role only). The reply is `{status: "delivered"}` (with `message_id` for an app sign-in), `{status: "busy", hint: <text>}` or `{status: "error", error: "not connected"}`. Without `force` or `interrupt` this is reject-busy: the room accepts the prompt only while the seat is idle; otherwise nothing is delivered and the `hint` is the first 120 characters of the latest assistant text, or `in progress`. `force` delivers to a busy seat (into Claude's own queue, run when its turn ends); `interrupt` also asks the seat to end its turn first. Both are an app sign-in's only: another sign-in gets an error reply `only the operator's app may force a send or interrupt a seat`. The interrupt reaches only a mod seat (claudiverse-seat 0.12.0); any other seat takes it as a force.
 - `interrupt` (observer role only). Forwarded to the room; no reply.
 - `permission_response` is covered on [permissions-and-questions.md](permissions-and-questions.md).
 
@@ -146,10 +148,22 @@ The page renders one `MessageBubble` per message, keyed by array index, then any
 
 ### Composer
 
+What Send does depends on the sign-in's scope (`hasAppPowers` in `server/web/src/lib/appOnly.ts`):
+
+| Sign-in | Send (form submit) | Send now |
+|---|---|---|
+| `app` or `super` | `send_message` with `force: true`: to an idle seat at once; to a busy one it is held for 15 s (or until the seat goes idle), when it can still be taken back, then goes into Claude's own queue. Tooltip `While Claude works it is held 15 s (you can cancel it), then goes into its queue`. | `send_message` with `interrupt: true`: the seat ends its current turn, then runs it. Tooltip `End Claude's current turn, then run this`. |
+| any other (`api`, a sign-in from before 2026-10-07) | `send_message` alone: delivered only while the seat is idle. Tooltip `Delivered only while the seat is idle`. | not shown |
+
 - A text input with the placeholder `Send a message to Claude...`.
-- Send (form submit): disabled while disconnected or when the input is blank after trimming. It sends the trimmed text as `send_message` and clears the input.
+- Send and Send now are disabled while disconnected, when the input is blank after trimming, and while a send is waiting for its reply. They send the trimmed text.
+- The input is cleared only when the reply is `delivered` or `held`. Otherwise the text stays and a line under the composer says why: `Not sent: the seat is busy (<hint>). Send it again when it is idle.`, `Not sent: <error>`, or, when the server does not answer, `No answer from the server; it may or may not have been sent.` The line goes away on the next delivered send.
 - Stop: sends `interrupt` with `{}`. Disabled while disconnected. Its tooltip is `Interrupt`.
 - The input is also disabled while disconnected.
+
+### Outbox
+
+Above the composer, while anything is on its way: an `Outbox` list. First the Sends the server still holds (`held` in the replay, then each `held_messages` event): each shows its text, `sending in <n> s` (counting down to its `deliver_at`), and two buttons. `Send now` posts `POST /api/notify/held/:id/now` (it goes out at once and ends Claude's turn), `Cancel` posts `DELETE /api/notify/held/:id`. Only a refusal is reported under the composer: `Too late: it has already gone to the seat.`, `That message is no longer held.`, or `No answer from the server; try again.`. Then the prompts waiting in Claude's own queue, oldest first, as the seat last reported them (a `prompt_queue` row, claudiverse-seat 0.12.0; see [sessions-and-rooms.md](../../server/sessions-and-rooms.md)). Each shows its text on one line and `in Claude's queue`, or `interrupting…` (in the danger colour) for a Send now whose turn the seat is ending. Nothing here takes a prompt back: the seat cannot remove one from Claude's queue. A seat that does not report its queue (anything older than claudiverse-seat 0.12.0) never shows an Outbox.
 
 ### Model picker
 
@@ -182,7 +196,7 @@ Choosing an option sends `send_message` with `{"content": "/model <id>"}`, for e
 
 - Blank page. The row failed to load (or is still loading). On failure you are redirected to the dashboard; check that you are logged in and that the seat id exists and belongs to your account.
 - `Disconnected`, with the composer, Stop and model picker disabled. The channel join has not succeeded, failed (see `Join error:` in the browser console; `not_found` means the seat is not yours, and host tokens cannot join), or the server sent `session_ended`. The page does not rejoin after `session_ended`; reload it.
-- Sending while the seat is busy. The server rejects the message (`status: "busy"`), but the page ignores the reply, so the text disappears from the input and nothing is delivered and nothing is shown. Wait for the seat to go idle and send again.
+- Sending while the seat is busy, from a sign-in that is not app-powered. The server rejects the message (`status: "busy"`); the text stays in the input and the reason is shown under it. Wait for the seat to go idle and send again, or sign in afresh so the panel holds an `app` token.
 - Messages that are doubled. Should not happen: the page reuses one socket, removes stale channels, and drops repeated `uuid`s. A message with no `uuid` that is re-delivered would still be duplicated.
 - The model picker does not work on a mod seat. This is a mismatch. The picker sends the text `/model <id>` as an ordinary `send_message`. The server's channel does not filter it, so for a mod seat it is queued in the seat's inbox and handed to the mod's `deliver` function in `agent/mod/hooks/register.ts`. `deliver` runs only `/compact` from the inbox; any other slash command is refused with the seat's log line `claudiverse: /model from the inbox was not run (only /compact is)`, and the seat is reported idle again. The picker therefore does nothing on a mod seat, and since it reflects the latest assistant reply, it keeps showing the old model. The server's own code for the API route (`notify_controller.ex`) likewise lists only `compact` as an inbox command. For a patched sidecar seat the text goes to the sidecar as `remote_input`; this page does not establish whether that runs `/model`.
 - Empty-state hint is wrong. This is a mismatch. The hint `claude --claudiverse-server ws://localhost:4000` appears only in `SessionPage.tsx` and in the project's old `PLAN.md` (which describes the flag as a planned addition to a patched Claude CLI). No such flag exists in the seat mod, the orchestrator scripts or the server. Seats are started as described in the [mod pages](../mod/mirroring.md) and by the host agent, not with this flag.

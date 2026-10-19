@@ -74,6 +74,14 @@ defmodule ClaudiverseServer.SeatInbox do
   """
   def forget(user_id, seat), do: GenServer.call(__MODULE__, {:forget, {user_id, seat}})
 
+  @doc """
+  An item's prompt text. An item is the text itself, or, for an app's send,
+  `%{"text" => text, "id" => message_id, "interrupt" => true}` (id and
+  interrupt optional; see Room.deliver_prompt/3).
+  """
+  def text(%{"text" => text}), do: text
+  def text(text) when is_binary(text), do: text
+
   @doc "The hook event that started the seat's newest poller, or nil."
   def last_event(user_id, seat), do: GenServer.call(__MODULE__, {:last_event, {user_id, seat}})
 

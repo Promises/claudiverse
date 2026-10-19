@@ -39,6 +39,7 @@ defmodule ClaudiverseServer.TestIsolation do
     Schedules.Scheduler,
     AutoResume.Server,
     ClaudiverseServer.GitHub.Poller,
+    ClaudiverseServer.AutoRestart.Job,
     Hosts
   ]
 

@@ -1,0 +1,33 @@
+#!/bin/sh
+#
+# pre-receive for a fleet branch repo (README.md): the private repo execution
+# sites push their work to, so that none of them needs push access to the real
+# origin. The operator's laptop fetches the fleet branches from here, and stays
+# the only machine that merges and pushes upstream.
+#
+# SITE is set by the forced command on the pushing key in the repo user's
+# authorized_keys; nothing a client sends can set it. Rules:
+#   SITE=laptop  anything: it pushes the mainline the sites fetch, and deletes
+#                fleet branches once they are merged.
+#   any other    only refs/heads/<prefix>-<SITE>-*, where <prefix> is this repo's
+#                fleet.prefix (git config). No other branch, no tag, no delete,
+#                and no non-fast-forward: history a reviewer has seen is never
+#                rewritten. One refused ref refuses the whole push.
+prefix=$(git config fleet.prefix) || { echo "refused: this repo has no fleet.prefix set"; exit 1; }
+[ -n "$SITE" ] || { echo "refused: no site (push over ssh with a registered key)"; exit 1; }
+[ "$SITE" = laptop ] && exit 0
+
+zero() { case "$1" in *[!0]*) return 1 ;; *) return 0 ;; esac; }
+fail=0
+while read -r old new ref; do
+  case "$ref" in
+    refs/heads/"$prefix"-"$SITE"-*) ;;
+    *) echo "refused: $ref (site $SITE may push only refs/heads/$prefix-$SITE-*)"; fail=1; continue ;;
+  esac
+  if zero "$new"; then
+    echo "refused: deleting $ref (only the laptop deletes branches)"; fail=1
+  elif ! zero "$old" && ! git merge-base --is-ancestor "$old" "$new"; then
+    echo "refused: $ref is not a fast-forward (reviewed history is never rewritten)"; fail=1
+  fi
+done
+exit $fail

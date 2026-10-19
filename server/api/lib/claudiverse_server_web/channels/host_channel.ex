@@ -8,10 +8,13 @@ defmodule ClaudiverseServerWeb.HostChannel do
   (remote_roots: whether this machine accepts whitelist additions from the
   desktop; the agent enforces it, this only lets the app show the option),
   and from agents with `start_profile`: "modes" [mode], "runtimes" [%{"name",
-  "version"}], "mcp" [catalog name] — the choices a profile may make there.
-  From 0.13: "spawn" %{"options" [model|pooled], "pool_only", "pooled"},
+  "version", "mod_version"}] (mod_version: 0.16.0, the version of the mod in
+  that runtime's checkout, nil for a runtime with none), "mcp" [catalog name]
+  — the choices a profile may make there.
+  From 0.13: "spawn" %{"options" [model|pooled|runtime|write], "pool_only", "pooled"},
   what a plain spawn may ask for there (nil from an older agent); from 0.14
-  also "runtime" and "version", what a plain or restarted seat runs there.
+  also "runtime" and "version", what a plain or restarted seat runs there;
+  from 0.17 "runtimes", the kinds of seat New seat may start (claude, pi).
   Server -> agent: "request" %{"request_id", "op", "args"}.
   Agent -> server: "reply" %{"request_id", "ok", "result" | "code", "error"}.
   """
@@ -32,7 +35,9 @@ defmodule ClaudiverseServerWeb.HostChannel do
         version: if(is_binary(params["version"]), do: params["version"], else: nil),
         remote_roots: params["remote_roots"] == true,
         modes: for(m <- List.wrap(params["modes"]), is_binary(m), do: m),
-        runtimes: for(%{"name" => n} = r <- List.wrap(params["runtimes"]), is_binary(n), do: %{name: n, version: r["version"]}),
+        runtimes:
+          for(%{"name" => n} = r <- List.wrap(params["runtimes"]), is_binary(n),
+              do: %{name: n, version: r["version"], mod_version: if(is_binary(r["mod_version"]), do: r["mod_version"])}),
         mcp: for(m <- List.wrap(params["mcp"]), is_binary(m), do: m),
         spawn: spawn_choices(params["spawn"]),
         ip: socket.assigns[:peer_ip]
@@ -114,11 +119,15 @@ defmodule ClaudiverseServerWeb.HostChannel do
     :ok
   end
 
-  @spawn_options ~w(model pooled)
+  @spawn_options ~w(model pooled runtime write)
+  @spawn_runtimes ~w(claude pi)
   defp spawn_choices(%{"options" => options} = s) when is_list(options) do
     %{options: Enum.filter(options, &(&1 in @spawn_options)), pool_only: s["pool_only"] == true, pooled: s["pooled"] == true,
       # 0.14: the runtime a plain (or restarted) seat gets, and its version.
-      runtime: if(is_binary(s["runtime"]), do: s["runtime"]), version: if(is_binary(s["version"]), do: s["version"])}
+      runtime: if(is_binary(s["runtime"]), do: s["runtime"]), version: if(is_binary(s["version"]), do: s["version"]),
+      # 0.17: the kinds of seat New seat may start there (claude, pi); an
+      # older agent starts Claude seats only.
+      runtimes: if(is_list(s["runtimes"]), do: Enum.filter(s["runtimes"], &(&1 in @spawn_runtimes)), else: ["claude"])}
   end
 
   defp spawn_choices(_), do: nil

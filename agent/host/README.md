@@ -113,6 +113,8 @@ Update with `git pull && ./install.sh`; the seats keep running. Remove with
 | `spawn_runtime` | The runtime the app's New seat uses |
 | `modes` | The permission modes offered here |
 | `allow_remote_roots` | Whether the desktop app may add folders |
+| `runtimes_dir` | Where Claude Code versions are kept (default `~/.claudiverse/runtimes`), see below |
+| `allow_remote_updates` | Whether the server may install a Claude Code version here and switch a runtime to it |
 | `relay_port` | Turns on the local relay (see `claude-relay.sh`) |
 
 MCP servers that profiles may name come from
@@ -125,6 +127,24 @@ MCP servers that profiles may name come from
 
 The running agent notices the change within a few seconds and re-joins with the
 new list, so no restart is needed. To remove a folder, delete it from `roots`.
+
+### Claude Code versions
+
+A runtime whose `bin` is its `current` link, `<runtimes_dir>/<runtime>/current`,
+is upgraded by switching the link, not by editing the config or restarting
+anything. Seats start on the new version when they next start, and runners whose
+`--bin` is the link spawn each new worker on it.
+
+    node lib/runtimes.mjs install 2.1.301            # from npm, sha512-checked, run once
+    node lib/runtimes.mjs activate stock+mod 2.1.301 # current -> versions/2.1.301/claude
+    node lib/runtimes.mjs list
+
+The running agent reads the link within a few seconds and re-joins, so the
+server's restart target follows it. With `"allow_remote_updates": true` the
+server may do the same through `runtime_install` and `runtime_activate`. They
+take only a version number and a runtime name, never a URL or a command, and a
+version is never overwritten. Switching back is `activate` with the old version.
+`lib/runtimes.mjs` needs only Node, so a machine without this agent can use it alone.
 
 ## Tests
 

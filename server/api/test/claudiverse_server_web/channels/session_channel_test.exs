@@ -84,6 +84,40 @@ defmodule ClaudiverseServerWeb.SessionChannelTest do
     assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "Hello from web"}}, 1000
   end
 
+  test "a viewer's replay carries the seat's prompt queue", %{socket: socket, session: session} do
+    queue = [%{"id" => "m1", "text" => "next", "queued_at" => "2026-10-15T08:00:00.000Z", "state" => "queued"}]
+    ClaudiverseServer.Sessions.Room.mirror_messages(session.id, [%{"type" => "prompt_queue", "queue" => queue}])
+
+    {:ok, _, _} = subscribe_and_join(socket, SessionChannel, "session:#{session.id}", %{"role" => "observer"})
+    assert_push "replay", %{"messages" => [], "prompt_queue" => ^queue}
+  end
+
+  test "force and interrupt over the channel: refused for the api token, delivered with a message_id for an app", %{user: user, socket: socket, session: session} do
+    ClaudiverseServer.Sessions.Room.register_sidecar(session.id, self())
+    {:ok, _, api_socket} = subscribe_and_join(socket, SessionChannel, "session:#{session.id}", %{"role" => "observer"})
+
+    for flag <- ["force", "interrupt"] do
+      ref = push(api_socket, "send_message", %{"content" => "x", flag => true})
+      assert_reply ref, :error, %{reason: "only the operator's app may force a send or interrupt a seat"}
+    end
+
+    refute_receive {:forward_to_sidecar, "remote_input", _}, 200
+
+    app = ClaudiverseServer.Accounts.create_user_api_token(user, "app")
+    {:ok, app_conn} = connect(UserSocket, %{"token" => app})
+    {:ok, _, app_socket} = subscribe_and_join(app_conn, SessionChannel, "session:#{session.id}", %{"role" => "observer"})
+
+    ref = push(app_socket, "send_message", %{"content" => "now", "interrupt" => true})
+    assert_reply ref, :ok, %{status: "delivered", message_id: id}
+    assert is_binary(id)
+    assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "now"}}
+
+    # The seat is busy: an app's unforced send is still refused as busy, with no id.
+    ref = push(app_socket, "send_message", %{"content" => "later"})
+    assert_reply ref, :ok, reply
+    assert reply.status == "busy" and not Map.has_key?(reply, :message_id)
+  end
+
   test "invalid token cannot connect" do
     assert :error = connect(UserSocket, %{"token" => "bogus"})
   end

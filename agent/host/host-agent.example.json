@@ -11,13 +11,18 @@
   "spawn_pooled": "<optional: true = the app's New seat and resume send model calls through the server's account pool (--pooled)>",
   "mcp": "<optional: an MCP config for spawned seats, e.g. one giving them the claudiverse cv_* tools>",
   "allow_remote_roots": false,
+  "_updates": "Optional. runtimes_dir: where Claude Code versions are kept (default ~/.claudiverse/runtimes). A runtime whose bin is <runtimes_dir>/<name>/current is upgraded by switching that link (node lib/runtimes.mjs install/activate); allow_remote_updates: true lets the server do it (runtime_install, runtime_activate).",
+  "runtimes_dir": "/Users/me/.claudiverse/runtimes",
+  "allow_remote_updates": false,
   "_relay": "Optional: the local relay for a plain `claude` (loopback only). Point the shell at it with claude-relay.zsh / claude-relay.bash, never with settings.json env (that overrides every seat's own routing).",
   "relay_port": 4097,
   "_profiles": "What a seat profile may choose on this machine. runtimes: name -> the binary it runs (absolute) and the Claude Code version it is (shown in the desktop); \"pool_only\": true when this machine has no Claude Code login of its own, so its seats run on the server's account pool. modes: a subset of default, acceptEdits, plan, auto (bypassPermissions is never allowed). MCP servers come from ~/.config/claudiverse/mcp-catalog.json ({\"mcpServers\": {name: entry}}), or mcp_catalog to put it elsewhere.",
   "runtimes": {
-    "stock+mod": { "bin": "/Users/me/.local/bin/claude", "version": "2.1.289" },
+    "stock+mod": { "bin": "/Users/me/.claudiverse/runtimes/stock+mod/current", "version": "2.1.289" },
     "patched": { "bin": "/Users/me/Documents/projects/claudiverse/patch-ref/claude-rel", "version": "2.1.289" }
   },
+  "_pi": "Optional: the app's New seat may start a pi seat here (cv-spawn --runtime pi, macOS only): pi on a local model, for when no Anthropic account is left. Its writes are limited to folders inside the roots (default: its own folder); it reads everything. bin: the pi binary; model: the pi model id it runs; router_url / router_model: the small model that switches thinking on and off per run (optional); fleet: default panic. One pi seat per machine (cv-spawn refuses a second).",
+  "pi": { "bin": "/Users/me/.local/bin/pi", "model": "remote-ollama/<model>", "router_url": "http://<ollama-host>:11434", "router_model": "qwen3:1.7b" },
   "modes": ["default", "acceptEdits", "plan", "auto"],
   "max_seats": 10,
   "min_interval_s": 10

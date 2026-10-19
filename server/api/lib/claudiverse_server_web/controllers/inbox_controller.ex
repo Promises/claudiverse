@@ -4,6 +4,10 @@ defmodule ClaudiverseServerWeb.InboxController do
   `asyncRewake` hook makes for its next prompt (see SeatInbox).
 
     200 text/plain   the prompt(s), oldest first, separated by a blank line
+    200 application/json  with `format=json` (claudiverse-seat 0.12.0+):
+                     {"prompts": [{"text", "id"?, "interrupt"?}]}, oldest first;
+                     an app's send carries its message id, and interrupt: true
+                     for a "send now" (end the current turn, then run it)
     204              nothing arrived within `wait`; poll again
     205              interrupt: press Escape in the seat's pane, then poll again
     409              a newer poll for this seat replaced this one; stop
@@ -46,7 +50,7 @@ defmodule ClaudiverseServerWeb.InboxController do
     case result do
       # Unregistered now, so later prompts queue; any already sent here go out
       # with this reply rather than dying in this process's mailbox.
-      {:prompts, prompts} -> send_prompts(conn, prompts ++ drain())
+      {:prompts, prompts} -> send_prompts(conn, prompts ++ drain(), params["format"])
       :replaced -> send_resp(conn, 409, "")
       :interrupt -> send_resp(conn, 205, "")
       :timeout -> respond_after_timeout(conn)
@@ -138,14 +142,21 @@ defmodule ClaudiverseServerWeb.InboxController do
   defp respond_after_timeout(conn) do
     case drain() do
       [] -> send_resp(conn, 204, "")
-      prompts -> send_prompts(conn, prompts)
+      prompts -> send_prompts(conn, prompts, conn.params["format"])
     end
   end
 
-  defp send_prompts(conn, prompts) do
+  # An item is the text, or an app's send as %{"text", "id", "interrupt"}
+  # (SeatInbox.text/1). An older mod polls without format=json and gets the
+  # texts alone, as before: it runs a "send now" as a plain send.
+  defp send_prompts(conn, prompts, "json") do
+    json(conn, %{prompts: Enum.map(prompts, &if(is_binary(&1), do: %{"text" => &1}, else: &1))})
+  end
+
+  defp send_prompts(conn, prompts, _format) do
     conn
     |> put_resp_content_type("text/plain")
-    |> send_resp(200, Enum.join(prompts, "\n\n"))
+    |> send_resp(200, Enum.join(Enum.map(prompts, &SeatInbox.text/1), "\n\n"))
   end
 
   defp drain do

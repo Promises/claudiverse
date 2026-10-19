@@ -28,6 +28,7 @@ defmodule ClaudiverseServerWeb.Router do
 
     # Unauthenticated liveness probe (container HEALTHCHECK + deploy smoke test).
     get "/health", HealthController, :index
+    get "/health/active", HealthController, :active
 
     # No open registration. The FIRST account signs up with the setup code
     # the server logs while it has none (ClaudiverseServer.Setup); later
@@ -77,6 +78,8 @@ defmodule ClaudiverseServerWeb.Router do
     get "/github/repos", GitHubController, :repos
     get "/fleets", RunnerController, :fleets
     patch "/fleets/:fleet", RunnerController, :update_fleet
+    get "/settings", SettingsController, :show
+    put "/settings", SettingsController, :update
     get "/profiles", ProfileController, :index
     post "/profiles", ProfileController, :create
     get "/profiles/:id", ProfileController, :show
@@ -107,6 +110,8 @@ defmodule ClaudiverseServerWeb.Router do
     get "/notify/pending", NotifyController, :pending
     get "/notify/status", NotifyController, :status
     post "/notify/send", NotifyController, :send
+    delete "/notify/held/:message_id", NotifyController, :cancel_held
+    post "/notify/held/:message_id/now", NotifyController, :held_now
     post "/notify/report", NotifyController, :report
     post "/notify/direct", NotifyController, :direct
 

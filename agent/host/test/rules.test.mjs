@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { timed, realRoots, listDirs, checkSpawn, checkResume, checkStopTitle, resolveInRoots, findTranscript, addRoot, removeRoot, defaultTitle, Refusal, MAX_DIRS,
          machineChoices, checkProfile, mcpConfigFor, isTrusted, trustKey, withTrust, setupDone, withSetupDone, spawnRuntime,
-         spawnChoices, spawnFlags } from "../lib/rules.mjs";
+         spawnChoices, spawnFlags, piRuntime, piFlags, piEnv } from "../lib/rules.mjs";
 
 async function tree() {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cvha-")));
@@ -100,9 +100,45 @@ test("spawn flags: the model asked for; pooling as asked, but a pool-only runtim
 
 test("spawn choices: what an app may ask this machine's plain spawn for", () => {
   assert.deepEqual(spawnChoices({ name: "stock+mod", poolOnly: true, pooled: true }, "2.1.296"),
-    { options: ["model", "pooled"], pool_only: true, pooled: true, runtime: "stock+mod", version: "2.1.296" });
-  assert.deepEqual(spawnChoices({ name: "x", poolOnly: false, pooled: false }), { options: ["model", "pooled"], pool_only: false, pooled: false, runtime: "x", version: null });
-  assert.deepEqual(spawnChoices(null), { options: ["model", "pooled"], pool_only: false, pooled: false, runtime: null, version: null });
+    { options: ["model", "pooled"], pool_only: true, pooled: true, runtime: "stock+mod", version: "2.1.296", runtimes: ["claude"] });
+  assert.deepEqual(spawnChoices({ name: "x", poolOnly: false, pooled: false }), { options: ["model", "pooled"], pool_only: false, pooled: false, runtime: "x", version: null, runtimes: ["claude"] });
+  assert.deepEqual(spawnChoices(null), { options: ["model", "pooled"], pool_only: false, pooled: false, runtime: null, version: null, runtimes: ["claude"] });
+  const pi = spawnChoices(null, null, true);
+  assert.deepEqual(pi.options, ["model", "pooled", "runtime", "write"]);
+  assert.deepEqual(pi.runtimes, ["claude", "pi"]);
+});
+
+test("spawn: runtime pi only where offered; its writes inside the roots, default its folder; nothing Claude-only", async () => {
+  const t = await tree();
+  const app = path.join(t.root, "app");
+  const lib = path.join(t.root, "lib");
+  assert.equal((await checkSpawn({ path: app }, t.roots, undefined, true)).runtime, null, "not asked: a Claude seat");
+  assert.equal((await checkSpawn({ path: app }, t.roots, undefined, true)).writes, null);
+  await refused(() => checkSpawn({ path: app, runtime: "pi" }, t.roots), "not_allowed");
+  const s = await checkSpawn({ path: app, runtime: "pi" }, t.roots, undefined, true);
+  assert.equal(s.runtime, "pi");
+  assert.deepEqual(s.writes, [app], "default: the seat's own folder");
+  assert.deepEqual((await checkSpawn({ path: app, runtime: "pi", write: [lib, app] }, t.roots, undefined, true)).writes, [lib, app]);
+  await refused(() => checkSpawn({ path: app, runtime: "pi", write: [path.join(t.base, "outside")] }, t.roots, undefined, true), "outside_roots");
+  for (const write of [[], "x", [7], Array(9).fill(app)]) await refused(() => checkSpawn({ path: app, runtime: "pi", write }, t.roots, undefined, true), "bad_request");
+  await refused(() => checkSpawn({ path: app, write: [app] }, t.roots, undefined, true), "bad_request");
+  await refused(() => checkSpawn({ path: app, runtime: "pi", mode: "plan" }, t.roots, undefined, true), "bad_request");
+  await refused(() => checkSpawn({ path: app, runtime: "pi", model: "opus" }, t.roots, undefined, true), "bad_request");
+  await refused(() => checkSpawn({ path: app, runtime: "pi", pooled: true }, t.roots, undefined, true), "bad_request");
+  await refused(() => checkSpawn({ path: app, runtime: "gpt" }, t.roots, undefined, true), "bad_request");
+});
+
+test("pi runtime: from the config's pi section, or none; a malformed one is an error", () => {
+  assert.equal(piRuntime({}), null);
+  const pi = piRuntime({ pi: { bin: "/x/pi", model: "remote-ollama/org/Qwen3.8-27B:q8_0", router_url: "http://ollama.test:11434", router_model: "qwen3:1.7b" } });
+  assert.deepEqual(pi, { bin: "/x/pi", model: "remote-ollama/org/Qwen3.8-27B:q8_0", routerUrl: "http://ollama.test:11434", routerModel: "qwen3:1.7b", fleet: "panic" });
+  for (const bad of [{ bin: "pi", model: "m" }, { bin: "/x/pi" }, { bin: "/x/pi", model: "m; rm -rf /" },
+                     { bin: "/x/pi", model: "m", router_url: "ftp://x" }, { bin: "/x/pi", model: "m", fleet: "a b" }])
+    assert.throws(() => piRuntime({ pi: bad }));
+  assert.deepEqual(piFlags(pi, { writes: ["/a", "/b"] }),
+    ["--runtime", "pi", "--origin", "spawn", "--fleet", "panic", "--model", "remote-ollama/org/Qwen3.8-27B:q8_0", "--write", "/a:/b"]);
+  assert.deepEqual(piEnv(pi), { CLAUDIVERSE_PI_ROUTER_URL: "http://ollama.test:11434", CLAUDIVERSE_PI_ROUTER_MODEL: "qwen3:1.7b" });
+  assert.deepEqual(piEnv(piRuntime({ pi: { bin: "/x/pi", model: "m" } })), {});
 });
 
 test("default titles are made safe for tmux", async () => {

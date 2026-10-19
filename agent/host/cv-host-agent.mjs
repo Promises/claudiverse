@@ -13,6 +13,10 @@
 //            folder inside the roots, and runtime, mode and MCP servers only
 //            from what THIS machine's config offers (see host-agent.example.json)
 //   add_root / remove_root — change the whitelist from the operator's desktop.
+//   runtime_list / runtime_install / runtime_activate — Claude Code versions
+//            kept here (lib/runtimes.mjs): install one from npm, switch a
+//            runtime's `current` link to it. Install and activate only where
+//            this machine's config says "allow_remote_updates": true.
 //
 // It also runs the LOCAL RELAY when the config sets "relay_port" (lib/relay.mjs):
 // a plain `claude` here points at http://127.0.0.1:<port> and its requests run
@@ -41,11 +45,14 @@ import { createRelay } from "./lib/relay.mjs";
 import { CYCLE, footerMode, dialogOpen } from "./lib/mode.mjs";
 import { sessionRecords, matchSeat, runnerSlots, runnerWorker, sameStart, statStart, tmuxSession, tmuxNames } from "./lib/adopt.mjs";
 import { idleProblem, unsentPrompt, readClaudeArgv, readClaudeEnv, rebuildArgs, capProblem, resumeCommand } from "./lib/restart.mjs";
-import { realRoots, listDirs, resolveInRoots, checkSpawn, checkResume, checkStopTitle, findTranscript, addRoot, removeRoot, Refusal,
+import { piRuntime, piFlags, piEnv, realRoots, listDirs, resolveInRoots, checkSpawn, checkResume, checkStopTitle, findTranscript, addRoot, removeRoot, Refusal,
          machineChoices, checkProfile, mcpConfigFor, isTrusted, trustKey, withTrust, setupDone, withSetupDone, spawnRuntime,
          spawnChoices, spawnFlags } from "./lib/rules.mjs";
+import { modVersion } from "./lib/modversion.mjs";
+import { install as installRuntime, activate as activateRuntime, activeVersion, installed as installedRuntimes, linkPath, DEFAULT_DIR as RUNTIMES_DIR,
+         RuntimeError } from "./lib/runtimes.mjs";
 
-const VERSION = "0.14.1";
+const VERSION = "0.17.0";
 const CONFIG_PATH = process.env.CLAUDIVERSE_HOST_AGENT_CONFIG || path.join(os.homedir(), ".config/claudiverse/host-agent.json");
 
 function log(...a) {
@@ -100,9 +107,40 @@ if (process.argv[2] === "add-root") {
 }
 
 const cfg = loadConfig();
+const runtimesDir = typeof cfg.runtimes_dir === "string" && path.isAbsolute(cfg.runtimes_dir) ? cfg.runtimes_dir : RUNTIMES_DIR;
+
+// A runtime that starts from its `current` link (lib/runtimes.mjs) is at the
+// version the link points at, whatever its config's "version" says: the link
+// is switched without touching the config, by this agent or by hand. Each
+// runtime's mod version is read from the checkout its config dir's settings
+// name (lib/modversion.mjs), so a git pull shows too. True when either changed.
+function refreshRuntimeVersions() {
+  let changed = false;
+  for (const [name, r] of Object.entries(cfg.runtimes || {})) {
+    if (!r || typeof r !== "object") continue;
+    if (r.bin === linkPath(runtimesDir, name)) {
+      const v = activeVersion(runtimesDir, name);
+      if (v && v !== r.version) {
+        r.version = v;
+        changed = true;
+      }
+    }
+    const configDir = typeof r.config_dir === "string" && path.isAbsolute(r.config_dir) ? r.config_dir : cfg.claude_config_dir;
+    const mod = modVersion(configDir) ?? undefined;
+    if (mod !== r.mod_version) {
+      r.mod_version = mod;
+      changed = true;
+    }
+  }
+  return changed;
+}
+refreshRuntimeVersions();
+
 // Checked at start: a spawn_runtime naming no runtime stops the agent here,
 // rather than every New seat failing later.
 const SPAWN_RUNTIME = spawnRuntime(cfg);
+// The same for pi seats: a malformed `pi` section stops the agent here.
+const PI = piRuntime(cfg);
 let roots = [];
 
 // Read fresh each time: the flag is the machine's, edited in its config.
@@ -249,6 +287,8 @@ async function launchProfile({ p, argv, sessionId, configDir, mcpFile, mcpBody }
 // one, launched as a profile on that runtime is (its binary, login token file
 // and config dir, the folder trusted so no dialog waits); else on `bin`.
 async function startPlain(seat) {
+  // A pi seat: cv-spawn --runtime pi on this machine's pi binary and model.
+  if (seat.runtime === "pi") return startSeat({ ...seat, bin: PI.bin, extra: piFlags(PI, seat), carryEnv: piEnv(PI) });
   const rt = SPAWN_RUNTIME;
   if (!rt) return startSeat({ ...seat, flags: spawnFlags(null, seat) });
   const argv = ["--origin", "spawn"];
@@ -282,7 +322,7 @@ async function startPreflight({ title, dir, sessionId, configDir = cfg.claude_co
     try {
       fs.accessSync(bin, fs.constants.X_OK);
     } catch {
-      throw new Refusal("not_found", `its Claude Code binary ${bin} is not there, or cannot run`);
+      throw new Refusal("not_found", `its binary ${bin} is not there, or cannot run`);
     }
   }
 }
@@ -758,10 +798,64 @@ async function remoteRoots(op, args) {
   return { roots };
 }
 
+// --- Claude Code versions (runtime_*) ------------------------------------------------
+
+// Read fresh each time, like allow_remote_roots: the flag is the machine's.
+function updatesAllowed() {
+  try {
+    return readJson().allow_remote_updates === true;
+  } catch {
+    return false;
+  }
+}
+
+function runtimeList() {
+  refreshRuntimeVersions();
+  const links = Object.entries(cfg.runtimes || {})
+    .filter(([name, r]) => r?.bin === linkPath(runtimesDir, name))
+    .map(([name, r]) => ({ name, version: r.version ?? null }));
+  return { dir: runtimesDir, installed: installedRuntimes(runtimesDir), linked: links, allow_remote_updates: updatesAllowed() };
+}
+
+let installing = null; // one install at a time: each is a ~120 MB download
+async function runtimeInstall(a) {
+  if (!updatesAllowed()) throw new Refusal("not_allowed", `this machine's config does not allow remote updates ("allow_remote_updates")`);
+  if (installing) throw new Refusal("busy", `already installing ${installing}`);
+  installing = String(a?.version);
+  try {
+    return await installRuntime({ version: a?.version, dir: runtimesDir, log });
+  } catch (e) {
+    throw e instanceof RuntimeError ? new Refusal(e.code, e.message) : e;
+  } finally {
+    installing = null;
+  }
+}
+
+// Only a runtime whose bin IS its current link: switching a link nothing
+// starts from would report a version no seat gets.
+function runtimeActivate(a) {
+  if (!updatesAllowed()) throw new Refusal("not_allowed", `this machine's config does not allow remote updates ("allow_remote_updates")`);
+  const name = a?.runtime;
+  if (cfg.runtimes?.[name]?.bin !== linkPath(runtimesDir, name))
+    throw new Refusal("not_allowed", `runtime ${name} does not start from ${linkPath(runtimesDir, name)}; switching that link would change nothing`);
+  let r;
+  try {
+    r = activateRuntime({ runtime: name, version: a?.version, dir: runtimesDir });
+  } catch (e) {
+    throw e instanceof RuntimeError ? new Refusal(e.code, e.message) : e;
+  }
+  log(`runtime ${name}: current -> ${r.version} (was ${r.previous ?? "nothing"})`);
+  if (refreshRuntimeVersions()) rejoinSoon(); // the server's target version
+  return r;
+}
+
 async function handle(op, args) {
   if (op === "add_root" || op === "remove_root") return remoteRoots(op, args);
+  if (op === "runtime_list") return runtimeList();
+  if (op === "runtime_install") return runtimeInstall(args);
+  if (op === "runtime_activate") return runtimeActivate(args);
   if (op === "ls") return listDirs(args?.path || "", roots);
-  if (op === "spawn") return startPlain(await checkSpawn(args || {}, roots));
+  if (op === "spawn") return startPlain(await checkSpawn(args || {}, roots, undefined, PI !== null));
   if (op === "resume") return startPlain(await checkResume(args || {}, roots));
   if (op === "start_profile") return startProfile(args || {});
   if (op === "stop") return stopSeat(args || {});
@@ -804,7 +898,7 @@ function connect() {
     const live = await liveSeats().catch(() => null);
     // A socket that closed or rejoined meanwhile is not this join's.
     if (jr !== joinRef || ws?.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify([joinRef, joinRef, topic, "phx_join", { roots, version: VERSION, remote_roots: remoteAllowed(), ...machineChoices(cfg, readCatalog()), spawn: spawnChoices(SPAWN_RUNTIME, cfg.runtimes?.[SPAWN_RUNTIME?.name]?.version), ...(live ? { live_seats: live } : {}) }]));
+    ws.send(JSON.stringify([joinRef, joinRef, topic, "phx_join", { roots, version: VERSION, remote_roots: remoteAllowed(), ...machineChoices(cfg, readCatalog()), spawn: spawnChoices(SPAWN_RUNTIME, cfg.runtimes?.[SPAWN_RUNTIME?.name]?.version, PI !== null), ...(live ? { live_seats: live } : {}) }]));
     clearInterval(heartbeat);
     heartbeat = setInterval(() => send("heartbeat", {}, null, "phoenix"), 30_000);
   });
@@ -869,6 +963,15 @@ fs.watchFile(CONFIG_PATH, { interval: 2000 }, async () => {
     ws?.close();
   }
 });
+
+// A current link switched by hand (node lib/runtimes.mjs activate ...): re-join
+// so the server's target version for restarts follows it.
+setInterval(() => {
+  if (refreshRuntimeVersions()) {
+    log(`runtime versions now ${Object.entries(cfg.runtimes || {}).map(([n, r]) => `${n} ${r?.version ?? "?"}${r?.mod_version ? ` (mod ${r.mod_version})` : ""}`).join(", ")}; re-joining`);
+    ws?.close();
+  }
+}, 5000);
 
 // A catalog edit changes what profiles may choose here: re-join so the
 // server's host list (the desktop's menus) shows it.

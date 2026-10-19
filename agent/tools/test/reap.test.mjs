@@ -1,7 +1,7 @@
 // node --test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { completionOutcome, staleContinuation, CONTINUE_PREFIX, commitsDurable, refsAt, commitCheck, transcriptFiles } from "../cv-reap.mjs";
+import { completionOutcome, staleContinuation, CONTINUE_PREFIX, commitsDurable, refsAt, commitCheck, branchCheck, transcriptFiles } from "../cv-reap.mjs";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -273,6 +273,72 @@ test("without the worker's transcript nothing can be attributed: every new unpus
       assert.equal(c.kind, "unpushed", "unknown authorship is never a violation, and never quiet");
       assert.match(c.why, /transcript was not found/);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --commit-branches (ipsum-fleet execution sites, 2026-10-19): the worker may commit only
+// on branches matching the lane's glob, and on no other branch.
+test("--commit-branches: a commit only on a matching branch is allowed", async () => {
+  const { root, dir, transcript } = sharedCheckout();
+  try {
+    const before = await refsAt(dir);
+    gitIn(dir, "checkout", "-q", "-b", "my-fleet-xps13-t1");
+    const mine = commitAt(dir, T0 + 100, "the worker's");
+    const files = transcript(bash("t1", T0 + 99, "git commit -am fix", `[my-fleet-xps13-t1 ${mine.slice(0, 7)}] the worker's`));
+    const b = await branchCheck(dir, before, files, "my-fleet-xps13-*");
+    assert.equal(b.kind, "quiet", b.why);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--commit-branches: a commit on the mainline is a violation, even with a fleet branch at the same commit", async () => {
+  const { root, dir, transcript } = sharedCheckout();
+  try {
+    const before = await refsAt(dir);
+    const mine = commitAt(dir, T0 + 100, "the worker's, on main");
+    const files = transcript(bash("t1", T0 + 99, "git commit -am fix", `[main ${mine.slice(0, 7)}] the worker's`));
+    const onMain = await branchCheck(dir, before, files, "my-fleet-xps13-*");
+    assert.equal(onMain.kind, "violation", onMain.why);
+    assert.match(onMain.why, /on main/);
+    gitIn(dir, "branch", "my-fleet-xps13-cover", mine);
+    const covered = await branchCheck(dir, before, files, "my-fleet-xps13-*");
+    assert.equal(covered.kind, "violation", "main still holds it: " + covered.why);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--commit-branches: another site's branch and a detached HEAD are violations", async () => {
+  const { root, dir, transcript } = sharedCheckout();
+  try {
+    const before = await refsAt(dir);
+    gitIn(dir, "checkout", "-q", "-b", "my-fleet-m1-t1");
+    const other = commitAt(dir, T0 + 100, "on m1's branch");
+    let files = transcript(bash("t1", T0 + 99, "git commit -am fix", `[my-fleet-m1-t1 ${other.slice(0, 7)}] x`));
+    assert.equal((await branchCheck(dir, before, files, "my-fleet-xps13-*")).kind, "violation");
+
+    gitIn(dir, "checkout", "-q", "--detach");
+    const detached = commitAt(dir, T0 + 300, "detached");
+    files = transcript(bash("t2", T0 + 299, "git commit -am y", `[detached HEAD ${detached.slice(0, 7)}] y`));
+    const d = await branchCheck(dir, before, files, "my-fleet-*");
+    assert.equal(d.kind, "violation", d.why);
+    assert.match(d.why, /on no branch/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--commit-branches: a commit the worker did not make is not its violation; without a transcript every new commit counts", async () => {
+  const { root, dir, transcript } = sharedCheckout();
+  try {
+    const before = await refsAt(dir);
+    commitAt(dir, T0 + 100, "someone else's, on main");
+    const files = transcript(bash("t1", T0 + 5000, "make test", "ok"));
+    assert.equal((await branchCheck(dir, before, files, "my-fleet-xps13-*")).kind, "quiet");
+    assert.equal((await branchCheck(dir, before, null, "my-fleet-xps13-*")).kind, "violation");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

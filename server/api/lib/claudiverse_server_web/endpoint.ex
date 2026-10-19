@@ -12,7 +12,7 @@ defmodule ClaudiverseServerWeb.Endpoint do
   ]
 
   socket "/socket", ClaudiverseServerWeb.UserSocket,
-    websocket: [connect_info: [:peer_data, session: @session_options]],
+    websocket: [connect_info: [:peer_data, :x_headers, session: @session_options]],
     longpoll: false
 
   # Serve at "/" the static files from "priv/static" directory.
@@ -34,6 +34,8 @@ defmodule ClaudiverseServerWeb.Endpoint do
   end
 
   plug Plug.RequestId
+  # The client's own address behind the blue/green proxy (Hosts, login throttle).
+  plug ClaudiverseServerWeb.ClientIp
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
   # The API proxy must see the raw request body, so it sits before the parsers.
