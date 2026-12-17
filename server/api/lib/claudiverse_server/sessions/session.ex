@@ -42,6 +42,9 @@ defmodule ClaudiverseServer.Sessions.Session do
     field :profile_id, :integer
     field :profile_revision, :integer
     field :tmux_session, :string
+    # What its runtime says it can do, as it registers: "queue" (Room:
+    # queue_seat?/1) is a pi seat that queues prompts while busy.
+    field :capabilities, {:array, :string}, default: []
     # Set from the apps (Sessions.Access); nil = derived.
     field :access, :string
     # The operator's paging switch (Sessions.Access): nil = derived; with
@@ -79,6 +82,7 @@ defmodule ClaudiverseServer.Sessions.Session do
       :profile_id,
       :profile_revision,
       :tmux_session,
+      :capabilities,
       :user_id
     ])
     |> validate_required([:type, :status, :user_id])

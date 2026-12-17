@@ -125,7 +125,10 @@ function Subscriptions({ subscriptions }: { subscriptions: GitHubSubscription[] 
                 (s.token ? (
                   <span>
                     Read with <span className={styles.metaValue}>{s.token.label}</span>
+                    {s.via === "public" && " (a public repository it does not list)"}
                   </span>
+                ) : s.unreached === "public_pending" ? (
+                  <span className={styles.hint}>Not read yet: the server is checking whether {s.repo} is public (within a minute).</span>
                 ) : s.unreached === "repos_not_loaded" ? (
                   <span className={styles.hint}>A token's list of repositories is not loaded yet: the server loads it within a minute.</span>
                 ) : (

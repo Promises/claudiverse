@@ -15,7 +15,7 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
   def lease(conn, params) do
     exclude = params |> Map.get("exclude_ids", []) |> List.wrap() |> Enum.map(&to_int/1)
 
-    case AnthropicAuths.lease(exclude_ids: Enum.reject(exclude, &is_nil/1)) do
+    case AnthropicAuths.lease(exclude_ids: Enum.reject(exclude, &is_nil/1)) |> for_seat() do
       {:ok, lease} ->
         # An exclude list means the caller is walking away from an account it
         # already had, i.e. a failover — a plain lease is a seat arriving. The
@@ -41,7 +41,7 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
     with %AnthropicAuth{} = auth <- AnthropicAuths.get_auth(id) do
       resets_at = parse_dt(params["resets_at"])
 
-      case AnthropicAuths.report_rate_limited(auth, resets_at, params["reason"]) do
+      case AnthropicAuths.report_rate_limited(auth, resets_at, params["reason"]) |> for_seat() do
         {:ok, next} ->
           record_seat(conn, next, "failover")
           json(conn, %{cooled: auth.label, next: render_lease(next)})
@@ -65,7 +65,7 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
 
   def unauthorized(conn, %{"id" => id}) do
     with %AnthropicAuth{} = auth <- AnthropicAuths.get_auth(id) do
-      case AnthropicAuths.report_unauthorized(auth) do
+      case AnthropicAuths.report_unauthorized(auth) |> for_seat() do
         {:ok, lease} ->
           json(conn, render_lease(lease))
 
@@ -81,6 +81,13 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
       nil -> conn |> put_status(:not_found) |> json(%{error: "unknown auth"})
     end
   end
+
+  # 🔑 AN API KEY NEVER LEAVES THE SERVER. These endpoints hand the token to the
+  # seat, and a seat would send a key as an OAuth bearer and fail; worse, it
+  # would then hold a credential that bills per token. Only the proxy spends
+  # the key (ProxyPlug), so to a seat leasing directly the pool is empty.
+  defp for_seat({:ok, %{kind: "api_key"}}), do: {:error, :no_available_auth}
+  defp for_seat(result), do: result
 
   # --- panel-facing ---------------------------------------------------------
 
@@ -186,6 +193,50 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
   def reauthorize(conn, _params),
     do: conn |> put_status(:bad_request) |> json(%{error: "bad_request", detail: "code and verifier are required"})
 
+  @doc """
+  `POST /api/anthropic_auths/api_key` — `{label, key?, priority?, billing?, ahead_until?}`:
+  add a pay-per-token API key to the pool, or replace one (which also clears
+  its spend cooldown). The key is checked with Anthropic first and never
+  echoed. `billing` is "free" (a monthly allowance, leased by priority among
+  the subscriptions) or "credit" (prepaid, leased after them all; default).
+  `ahead_until` (ISO 8601 or unix seconds; null clears it) leases the key by
+  its priority, ahead of subscriptions, until then. Without `key`, only those
+  settings of an existing API key change.
+  App or super token: every pooled seat may end up billed on it.
+  """
+  def api_key(conn, %{"label" => label, "key" => key} = params) when is_binary(label) and is_binary(key),
+    do: api_key_settings(conn, label, key, params)
+
+  def api_key(conn, %{"label" => label} = params) when is_binary(label) and not is_map_key(params, "key"),
+    do: api_key_settings(conn, label, nil, params)
+
+  def api_key(conn, _params),
+    do: conn |> put_status(:bad_request) |> json(%{error: "bad_request", detail: "label is required, and key must be a string when given"})
+
+  defp api_key_settings(conn, label, key, params) do
+    if ClaudiverseServer.Accounts.app_powers?(conn.assigns[:token_context]) do
+      ahead = params["ahead_until"]
+      opts =
+        [priority: to_int(params["priority"]), billing: params["billing"]] ++
+          if(Map.has_key?(params, "ahead_until"), do: [ahead_until: parse_dt(ahead)], else: [])
+
+      result =
+        if ahead != nil and opts[:ahead_until] == nil,
+          do: {:error, "ahead_until must be ISO 8601 or unix seconds, or null"},
+          else: AnthropicAuths.add_api_key(label, key, opts)
+
+      case result do
+        {:ok, auth} -> json(conn, render_auth(auth))
+        {:error, %Ecto.Changeset{} = cs} -> conn |> put_status(:bad_request) |> json(%{error: "invalid", detail: inspect(cs.errors)})
+        {:error, reason} when is_binary(reason) -> conn |> put_status(:bad_request) |> json(%{error: "rejected", detail: reason})
+        {:error, reason} -> conn |> put_status(:bad_request) |> json(%{error: inspect(reason)})
+      end
+    else
+      conn |> put_status(:forbidden) |> json(%{error: "forbidden", detail: "adding an API key is app-only"})
+    end
+  end
+
+
   defp who(%{email: e}) when is_binary(e), do: e
   defp who(%{uuid: u}) when is_binary(u), do: "account #{u}"
   defp who(_), do: "an unknown account"
@@ -246,8 +297,47 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
         conn |> put_status(:forbidden) |> json(%{error: "choosing the preferred account is app-only"})
 
       auth = AnthropicAuths.get_auth(id) ->
-        {:ok, auths} = AnthropicAuths.make_preferred(auth, conn.assigns.current_user.email)
-        json(conn, %{auths: Enum.map(auths, &render_auth/1), current_id: AnthropicAuths.current_id()})
+        case AnthropicAuths.make_preferred(auth, conn.assigns.current_user.email) do
+          {:ok, auths} ->
+            json(conn, %{auths: Enum.map(auths, &render_auth/1), current_id: AnthropicAuths.current_id()})
+
+          {:error, :api_key_is_never_preferred} ->
+            conn
+            |> put_status(:bad_request)
+            |> json(%{error: "api_key", detail: "#{auth.label} is an API key: it is used only when every subscription account is out"})
+        end
+
+      true ->
+        conn |> put_status(:not_found) |> json(%{error: "unknown auth"})
+    end
+  end
+
+  @doc """
+  POST /api/anthropic_auths/:id/pace `{"target": 97}` paces the account to
+  that weekly percent by each reset (AnthropicAuths.Pacing); `{"target":
+  null}` stops pacing it. App or super token, like `preferred`: it moves the
+  whole fleet's usage.
+  """
+  def pace(conn, %{"id" => id} = params) do
+    cond do
+      not ClaudiverseServer.Accounts.app_powers?(conn.assigns[:token_context]) ->
+        conn |> put_status(:forbidden) |> json(%{error: "pacing an account is app-only"})
+
+      not Map.has_key?(params, "target") ->
+        conn |> put_status(:bad_request) |> json(%{error: "target is required: a weekly percent 10-99, or null to stop pacing"})
+
+      auth = AnthropicAuths.get_auth(id) ->
+        case AnthropicAuths.Pacing.set_target(auth, params["target"]) do
+          {:ok, auth} ->
+            ClaudiverseServer.AnthropicAuths.UsagePoller.reconsider()
+            json(conn, %{auth: render_auth(auth)})
+
+          {:error, :api_key_is_never_paced} ->
+            conn |> put_status(:bad_request) |> json(%{error: "#{auth.label} is an API key: it has no weekly limit to pace"})
+
+          {:error, _} ->
+            conn |> put_status(:bad_request) |> json(%{error: "target is a whole weekly percent 10-99, or null"})
+        end
 
       true ->
         conn |> put_status(:not_found) |> json(%{error: "unknown auth"})
@@ -273,6 +363,11 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
     %{
       id: a.id,
       label: a.label,
+      # "oauth" (a subscription login) or "api_key" (billed per token, no usage).
+      kind: a.kind,
+      ahead_until: a.ahead_until,
+      # API keys: "free" (monthly allowance) or "credit" (prepaid).
+      billing: a.billing,
       account_email: a.account_email,
       account_uuid: a.account_uuid,
       status: effective_status(a),
@@ -290,7 +385,14 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
       last_refreshed_at: a.last_refreshed_at,
       last_leased_at: a.last_leased_at,
       usage: a.usage_snapshot,
-      usage_checked_at: a.usage_checked_at
+      usage_checked_at: a.usage_checked_at,
+      # AnthropicAuths.Pacing: the weekly percent it is paced to (null: not
+      # paced), whether it is promoted now, the last decision in words, and the
+      # learned list-price USD per 1% of its week.
+      pace_target: a.pace_target,
+      pace_promoted_at: a.pace_promoted_at,
+      pace_note: a.pace_note,
+      pace_usd_per_pct: a.pace_usd_per_pct
     }
   end
 

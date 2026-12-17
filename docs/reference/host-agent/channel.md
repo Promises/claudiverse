@@ -63,6 +63,7 @@ The join payload is built fresh on every connect:
 | `runtimes` | A list of `{name, version}` for each entry of the config key `runtimes` that has an absolute `bin`; `version` is `null` when not configured. |
 | `mcp` | The names in the MCP catalog file (`mcp_catalog`, default `~/.config/claudiverse/mcp-catalog.json`, key `mcpServers`) that are valid names. |
 | `spawn` | 0.13.0+: what a plain spawn may ask for here, `{options, pool_only, pooled}` (`options` within `model`, `pooled`); 0.14.0+ also `runtime` and `version`, the spawn runtime a plain or restarted seat gets and the Claude Code build it pins. |
+| `reboot` | 0.23.0+: the safe reboot's state, `{recoverable, prepared, last_reopen, reopening}`. See [Safe reboot](safe-reboot.md). |
 | `live_seats` | 0.12.0+: the tmux sessions with a Claude Code process in their pane (the pane's process or its child has a session record in a configured config folder), read at this join. No tmux server, as after a reboot, is `[]`. Left out when tmux could not say (any other `list-sessions` failure), and the server then changes nothing. |
 
 Example:
@@ -151,6 +152,9 @@ or, for a refusal or error:
 | `restart_seat` | 0.14.0: stops an idle seat cleanly and starts it again on the current runtime; a plain-terminal seat comes back in tmux. | [Seat control](seat-control.md) |
 | `locate_seat` | Finds the running process an adopting profile would stop. | [Adopting a running seat](adopt.md) |
 | `release_seat` | Stops that process so the profile can start. | [Adopting a running seat](adopt.md) |
+| `prepare_reboot` | 0.23.0: writes down every seat and runner slot; reopened by the agent itself after the reboot. | [Safe reboot](safe-reboot.md) |
+| `reopen_seats` | 0.23.0: starts again what an unexpected reboot's list holds. | [Safe reboot](safe-reboot.md) |
+| `reboot_status` | 0.23.0: the join's `reboot`. | [Safe reboot](safe-reboot.md) |
 | `add_root` | Adds a folder to the whitelist, only if `allow_remote_roots` is true. | [Roots](roots.md) |
 | `remove_root` | Removes a folder from the whitelist; always accepted. | [Roots](roots.md) |
 
@@ -161,6 +165,10 @@ or, for a refusal or error:
 ```
 
 Keys are tmux session names (seat titles); values are the mode read from the pane footer. Only changes since the last report are sent. The agent skips a pane that has no Claude Code session, an empty capture, or an open dialog. It forgets what it has reported on each successful join, so the server gets a full report after every (re)connect. The server accepts only the modes `default`, `acceptEdits`, `plan`, `auto`, and applies them to that host's running, non-proxy seats by exact title.
+
+### Unsolicited push: `reboot_status`
+
+0.23.0: the join's `reboot` object, pushed whenever it changes (a prepare, a reopen). See [Safe reboot](safe-reboot.md).
 
 ### Refusal codes
 

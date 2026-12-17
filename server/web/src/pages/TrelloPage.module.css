@@ -1,0 +1,317 @@
+/* The Accounts and GitHub pages' look: their cards, badges and buttons are shared. */
+
+.page {
+  padding: 2rem;
+  max-width: 60rem;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.back { composes: back from "./AccountsPage.module.css"; }
+.title { composes: title from "./AccountsPage.module.css"; }
+.subtitle { composes: subtitle from "./AccountsPage.module.css"; }
+.warning { composes: warning from "./AccountsPage.module.css"; }
+.warningTitle { composes: warningTitle from "./AccountsPage.module.css"; }
+.card { composes: card from "./AccountsPage.module.css"; }
+.label { composes: label from "./AccountsPage.module.css"; }
+.account { composes: email from "./AccountsPage.module.css"; }
+.spacer { composes: spacer from "./AccountsPage.module.css"; }
+.badge { composes: badge from "./AccountsPage.module.css"; }
+.available { composes: available from "./AccountsPage.module.css"; }
+.cooling { composes: cooling from "./AccountsPage.module.css"; }
+.needsReauth { composes: needsReauth from "./AccountsPage.module.css"; }
+.meta { composes: meta from "./AccountsPage.module.css"; }
+.metaValue { composes: metaValue from "./AccountsPage.module.css"; }
+.button { composes: button from "./AccountsPage.module.css"; }
+.danger { composes: danger from "./AccountsPage.module.css"; }
+.hint { composes: hint from "./AccountsPage.module.css"; }
+.error { composes: error from "./AccountsPage.module.css"; }
+.empty { composes: empty from "./AccountsPage.module.css"; }
+.input { composes: input from "./AccountsPage.module.css"; }
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.5rem;
+}
+
+/* --- sections ------------------------------------------------------------- */
+
+.section {
+  margin-bottom: 2.5rem;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.sectionTitle {
+  font-size: 1.1rem;
+  font-weight: 600;
+  margin: 0 0 0.75rem;
+  color: var(--text-heading);
+}
+
+.sectionHead .sectionTitle {
+  margin: 0;
+}
+
+.count {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--warn-fg, #e7c76e);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.cardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
+
+.time {
+  color: var(--text-muted, #8b8b8b);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.boardLink {
+  color: var(--link, #7cc4ff);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.boardName {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* --- write requests ------------------------------------------------------- */
+
+.reason {
+  margin: 0;
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approve {
+  color: var(--ok-fg, #6ee7a0);
+}
+
+.decided {
+  margin-top: 1rem;
+  color: var(--text-muted, #8b8b8b);
+}
+
+.decidedSummary {
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+/* --- rows: decided requests, grants, a board's titles ---------------------- */
+
+.rows {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+.row,
+.grantLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.row {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--border, #2e2e2e);
+  font-size: 0.85rem;
+}
+
+.rowSeat {
+  font-weight: 600;
+  color: var(--text-heading);
+  overflow-wrap: anywhere;
+}
+
+/* --- write grants --------------------------------------------------------- */
+
+.grant {
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border, #2e2e2e);
+  border-radius: 6px;
+  background: var(--surface, #161616);
+  margin-bottom: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.stale {
+  border-color: var(--warning-border, #8a6d1f);
+  background: var(--warning-bg, #2a2410);
+}
+
+.cleanup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.9rem;
+}
+
+.confirm {
+  margin-top: 0.6rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--err-fg, #f08a8a);
+  border-radius: 6px;
+  background: var(--err-bg, #331616);
+  font-size: 0.9rem;
+}
+
+.confirmList {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.failures {
+  list-style: none;
+  margin: 0 0 0.75rem;
+  padding: 0;
+}
+
+/* --- board subscriptions -------------------------------------------------- */
+
+.assign {
+  border: 1px solid var(--border, #2e2e2e);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  background: var(--surface, #161616);
+  margin-bottom: 1rem;
+}
+
+.formTitle {
+  font-weight: 600;
+  margin: 0 0 0.75rem;
+}
+
+.assignFields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.field {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.fieldLabel {
+  display: block;
+  font-size: 0.85rem;
+  margin-bottom: 0.35rem;
+  color: var(--text-muted, #8b8b8b);
+}
+
+.subscription {
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border, #2e2e2e);
+}
+
+.subscription:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.subscription .meta {
+  margin-top: 0.4rem;
+}
+
+.titleCode {
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.scope {
+  color: var(--text-muted, #8b8b8b);
+  font-size: 0.8rem;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.25rem 0.15rem 0.6rem;
+  border: 1px solid var(--border, #2e2e2e);
+  border-radius: 999px;
+  background: var(--surface-raised, #1e1e1e);
+  font-size: 0.8rem;
+}
+
+.chip .error {
+  margin: 0 0 0 0.25rem;
+}
+
+.chipRemove {
+  border: none;
+  background: none;
+  color: var(--text-muted, #8b8b8b);
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.1rem 0.35rem;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.chipRemove:hover:not(:disabled) {
+  color: var(--err-fg, #f08a8a);
+  background: var(--surface-hover, #262626);
+}
+
+.chipRemove:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+  .page {
+    padding: 1rem;
+  }
+
+  .assignFields .button {
+    width: 100%;
+  }
+}

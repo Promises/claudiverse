@@ -81,6 +81,9 @@ defmodule ClaudiverseServer.SeatInbox do
   """
   def text(%{"text" => text}), do: text
   def text(text) when is_binary(text), do: text
+  # A control item for a queue seat (%{"cancel" => id}, %{"promote" => id}):
+  # no prompt in it, so nothing for a sidecar or a plain-text poller.
+  def text(_control), do: nil
 
   @doc "The hook event that started the seat's newest poller, or nil."
   def last_event(user_id, seat), do: GenServer.call(__MODULE__, {:last_event, {user_id, seat}})

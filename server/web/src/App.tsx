@@ -5,8 +5,11 @@ import SetupPage from "./pages/SetupPage";
 import DashboardPage from "./pages/DashboardPage";
 import SessionPage from "./pages/SessionPage";
 import ForumPage from "./pages/ForumPage";
+import HandoffsPage from "./pages/HandoffsPage";
+import SchedulesPage from "./pages/SchedulesPage";
 import AccountsPage from "./pages/AccountsPage";
 import GitHubPage from "./pages/GitHubPage";
+import TrelloPage from "./pages/TrelloPage";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -62,10 +65,34 @@ export default function App() {
         }
       />
       <Route
+        path="/handoffs"
+        element={
+          <ProtectedRoute>
+            <HandoffsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/schedules"
+        element={
+          <ProtectedRoute>
+            <SchedulesPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/github"
         element={
           <ProtectedRoute>
             <GitHubPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/trello"
+        element={
+          <ProtectedRoute>
+            <TrelloPage />
           </ProtectedRoute>
         }
       />

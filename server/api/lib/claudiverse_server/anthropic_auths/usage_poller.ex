@@ -70,7 +70,7 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   @impl true
   def handle_info(:poll, state) do
     poll_all()
-    state = maybe_announce_upgrade(state)
+    state = maybe_announce_upgrade(state, pace())
     Process.send_after(self(), :poll, interval())
     {:noreply, state}
   end
@@ -78,12 +78,26 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
-  def handle_cast(:reconsider, state), do: {:noreply, maybe_announce_upgrade(state)}
+  def handle_cast(:reconsider, state), do: {:noreply, maybe_announce_upgrade(state, pace())}
 
   @impl true
   def handle_call(:poll, _from, state) do
     result = poll_all()
-    {:reply, result, maybe_announce_upgrade(state)}
+    {:reply, result, maybe_announce_upgrade(state, pace())}
+  end
+
+  # Pacing's decisions for this tick; "pace" names the cause of the pool ping
+  # when one of them promoted or demoted an account. It never takes the poller
+  # down: a failure leaves every account as it was.
+  defp pace do
+    case AnthropicAuths.Pacing.run() do
+      {:ok, decisions} -> if Enum.any?(decisions, &(&1.action in [:promote, :demote])), do: "pace"
+      _ -> nil
+    end
+  rescue
+    e ->
+      Logger.warning("[pacing] skipped this tick: #{Exception.message(e)}")
+      nil
   end
 
   # --- preferred-account recovery -------------------------------------------
@@ -107,11 +121,14 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   # it through the timer would need a live poll and a real cooldown lapse — i.e.
   # a test nobody runs, which is the same as untested.
   @doc false
-  def maybe_announce_upgrade(state) do
+  # `cause`: what changed the order, named in the pool ping when the best
+  # account changes ("pace" when Pacing promoted or demoted an account this
+  # tick); nil for the usual upgrade/degrade.
+  def maybe_announce_upgrade(state, cause \\ nil) do
     best =
       AnthropicAuths.list_auths()
       |> Enum.filter(&AnthropicAuth.leasable?/1)
-      |> Enum.sort_by(&{&1.priority, &1.id})
+      |> Enum.sort_by(&AnthropicAuth.rank/1)
       |> List.first()
 
     prev = Map.get(state, :best_id)
@@ -135,7 +152,7 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
       improvement?(best, prev) ->
         Logger.info("[anthropic_auths] preferred account #{best.label} available — notifying seats")
         broadcast_upgrade()
-        AnthropicAuths.notify_pool("upgrade")
+        AnthropicAuths.notify_pool(cause || "upgrade")
         %{state | best_id: best.id}
 
       # Best changed and got WORSE: the account seats were on stopped being
@@ -147,9 +164,9 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
       # 5 min). The nudge is the same as an upgrade's: each seat re-leases and
       # takes whatever the lease returns, so the ordering stays in one place.
       true ->
-        Logger.info("[anthropic_auths] best account now #{best.label} (the previous one is not leasable) — moving seats")
+        Logger.info("[anthropic_auths] best account now #{best.label} (#{cause || "the previous one is not leasable"}) — moving seats")
         broadcast_upgrade()
-        AnthropicAuths.notify_pool("degrade")
+        AnthropicAuths.notify_pool(cause || "degrade")
         %{state | best_id: best.id}
     end
   end
@@ -160,7 +177,7 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   defp improvement?(best, prev_id) do
     case AnthropicAuths.get_auth(prev_id) do
       nil -> true
-      prev -> {best.priority, best.id} < {prev.priority, prev.id}
+      prev -> AnthropicAuth.rank(best) < AnthropicAuth.rank(prev)
     end
   end
 
@@ -184,6 +201,8 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   defp poll_all do
     AnthropicAuths.list_auths()
     |> Enum.reject(&(&1.status == "needs_reauth"))
+    # An API key has no subscription usage to poll (refresh_usage/1 says so).
+    |> Enum.reject(&(&1.kind == "api_key"))
     |> Enum.map(&poll_one/1)
   end
 
@@ -233,7 +252,34 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   @doc false
   def apply_threshold(%AnthropicAuth{usage_snapshot: nil}), do: :ok
 
-  def apply_threshold(%AnthropicAuth{usage_snapshot: usage} = auth) do
+  # An operator-set cooldown (reason starting "operator ") is never overridden
+  # and never lifted by the poll: the operator pushed this account out of the
+  # pool on purpose (2026-11-27: "use only the API keys", forced on personal;
+  # the poll erased the forced reason within one pass and the last-resort
+  # margin leased it again).
+  #
+  # Only while it lasts. Once its `cooldown_until` has passed, the reason is
+  # history and the account is polled like any other. Without that, an expired
+  # forced cooldown exempted the account from the poll for good: work sat
+  # "available" at weekly 100% and personal at 99% (2026-11-28), and only a 429
+  # could take them out.
+  def apply_threshold(%AnthropicAuth{cooldown_reason: "operator " <> _} = auth) do
+    if operator_cooldown_active?(auth) do
+      Logger.info("[anthropic_auths] #{auth.label} keeps its operator-set cooldown; the poll changes nothing")
+      :ok
+    else
+      apply_usage(auth)
+    end
+  end
+
+  def apply_threshold(%AnthropicAuth{} = auth), do: apply_usage(auth)
+
+  defp operator_cooldown_active?(%AnthropicAuth{cooldown_until: %DateTime{} = until}),
+    do: DateTime.compare(until, DateTime.utc_now()) == :gt
+
+  defp operator_cooldown_active?(_), do: false
+
+  defp apply_usage(%AnthropicAuth{usage_snapshot: usage} = auth) do
     case cooldown_for(usage) do
       nil ->
         maybe_lift(auth, usage, threshold())
@@ -253,6 +299,30 @@ defmodule ClaudiverseServer.AnthropicAuths.UsagePoller do
   def cooldown_for(nil), do: nil
 
   def cooldown_for(usage) do
+    if extra_usage_left?(usage), do: nil, else: limits_cooldown(usage)
+  end
+
+  # 🔑 EXTRA USAGE CARRIES AN ACCOUNT PAST ITS PLAN LIMITS. With it switched on
+  # and its monthly cap not reached, Anthropic bills requests beyond a limit to
+  # the account's credits instead of refusing them, so a limit at 100% does not
+  # make the account unusable. Operator 2026-11-28: $50 extra usage on work at
+  # weekly 100%; the poll cooled work with $15 of it unspent.
+  # Read from `extra_usage` only: `is_enabled` true, `spend_limit_reached` not
+  # true, and the utilization (when given) under 100. Anything missing or
+  # unparseable is "no extra usage": a misread here would lease an account that
+  # really is out.
+  @doc false
+  def extra_usage_left?(%{"extra_usage" => %{"is_enabled" => true} = e}) do
+    e["spend_limit_reached"] != true and
+      case e["utilization"] do
+        u when is_number(u) -> u < 100
+        _ -> true
+      end
+  end
+
+  def extra_usage_left?(_), do: false
+
+  defp limits_cooldown(usage) do
     threshold = threshold()
 
     over =

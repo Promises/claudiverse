@@ -99,6 +99,7 @@ defmodule ClaudiverseServer.Runners do
     row = Repo.get_by(Slot, user_id: user_id, slot: report.slot)
     continues? = row && DateTime.diff(now, row.last_seen_at, :millisecond) <= missing_after_ms()
     attrs = [fleet: report[:fleet], state: report.state, host: report[:host], lane: report[:lane],
+             channel: report[:channel], task_source: report[:task_source],
              beating_since: if(continues?, do: row.beating_since, else: now), last_seen_at: now]
 
     if row do

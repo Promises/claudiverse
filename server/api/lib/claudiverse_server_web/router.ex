@@ -76,10 +76,34 @@ defmodule ClaudiverseServerWeb.Router do
     delete "/github/tokens/:id", GitHubController, :delete
     get "/github/subscriptions", GitHubController, :subscriptions
     get "/github/repos", GitHubController, :repos
+    get "/trello/tokens", TrelloController, :index
+    post "/trello/tokens", TrelloController, :create
+    post "/trello/tokens/:id/check", TrelloController, :check
+    delete "/trello/tokens/:id", TrelloController, :delete
+    get "/trello/boards", TrelloController, :boards
+    get "/trello/boards/:board/lists", TrelloController, :lists
+    get "/trello/subscriptions", TrelloController, :subscriptions
+    post "/trello/assign", TrelloController, :assign
+    post "/trello/unassign", TrelloController, :unassign
+    post "/trello/write_requests", TrelloWriteController, :request
+    get "/trello/write_requests", TrelloWriteController, :index
+    post "/trello/write_requests/:id/approve", TrelloWriteController, :approve
+    post "/trello/write_requests/:id/deny", TrelloWriteController, :deny
+    get "/trello/grants", TrelloWriteController, :grants
+    delete "/trello/grants/:id", TrelloWriteController, :revoke
+    post "/trello/cards", TrelloWriteController, :create_card
+    post "/trello/cards/:card/move", TrelloWriteController, :move_card
+    post "/trello/cards/:card/update", TrelloWriteController, :update_card
+    get "/trello/cards/:card", TrelloWriteController, :show_card
+    post "/trello/cards/:card/comments", TrelloWriteController, :comment
     get "/fleets", RunnerController, :fleets
     patch "/fleets/:fleet", RunnerController, :update_fleet
     get "/settings", SettingsController, :show
     put "/settings", SettingsController, :update
+    get "/seat_settings", SeatSettingsController, :index
+    get "/seat_settings/:seat", SeatSettingsController, :show
+    put "/seat_settings/:seat", SeatSettingsController, :update
+    post "/seat_settings/:seat/pick_model", SeatSettingsController, :pick_model
     get "/profiles", ProfileController, :index
     post "/profiles", ProfileController, :create
     get "/profiles/:id", ProfileController, :show
@@ -99,6 +123,9 @@ defmodule ClaudiverseServerWeb.Router do
     post "/sessions/:id/restart", RestartController, :restart_one
     post "/hosts/restart_idle", RestartController, :restart_idle
     post "/hosts/:host/restart_idle", RestartController, :restart_idle
+    post "/hosts/:host/prepare_reboot", RebootController, :prepare
+    get "/hosts/:host/reboot", RebootController, :show
+    post "/hosts/:host/reopen_seats", RebootController, :reopen
     get "/app/builds/latest", AppBuildController, :latest
     get "/app/builds/:id/apk", AppBuildController, :apk
     get "/human_requests", HumanRequestController, :index
@@ -111,6 +138,8 @@ defmodule ClaudiverseServerWeb.Router do
     get "/notify/status", NotifyController, :status
     post "/notify/send", NotifyController, :send
     delete "/notify/held/:message_id", NotifyController, :cancel_held
+    delete "/sessions/:id/queue/:item_id", NotifyController, :queue_cancel
+    post "/sessions/:id/queue/:item_id/steer", NotifyController, :queue_steer
     post "/notify/held/:message_id/now", NotifyController, :held_now
     post "/notify/report", NotifyController, :report
     post "/notify/direct", NotifyController, :direct
@@ -136,10 +165,12 @@ defmodule ClaudiverseServerWeb.Router do
     get "/anthropic_auths/usage_history", AnthropicAuthController, :usage_history
     post "/anthropic_auths/authorize", AnthropicAuthController, :authorize
     post "/anthropic_auths/complete", AnthropicAuthController, :complete
+    post "/anthropic_auths/api_key", AnthropicAuthController, :api_key
     post "/anthropic_auths/:id/reauthorize/complete", AnthropicAuthController, :reauthorize
     post "/anthropic_auths/:id/usage", AnthropicAuthController, :refresh_usage
     delete "/anthropic_auths/:id", AnthropicAuthController, :delete
     post "/anthropic_auths/:id/preferred", AnthropicAuthController, :preferred
+    post "/anthropic_auths/:id/pace", AnthropicAuthController, :pace
 
     post "/kb/documents", KnowledgeController, :create
     get "/kb/documents/:id", KnowledgeController, :show
@@ -181,6 +212,22 @@ defmodule ClaudiverseServerWeb.Router do
     post "/tasks/:id/release", TaskController, :release
     post "/tasks/:id/supersede", TaskController, :supersede
     post "/tasks/:id/deps", TaskController, :add_dep
+
+    # Z.ai Coding Plan keys and their quota (ClaudiverseServer.Zai)
+    get "/zai/keys", ZaiController, :index
+    get "/zai/routes", ZaiController, :routes
+    get "/usage_stats", UsageStatsController, :index
+    post "/zai/keys", ZaiController, :create
+    post "/zai/keys/:id/check", ZaiController, :check
+    post "/zai/keys/:id/billing", ZaiController, :billing
+    post "/zai/keys/opencode-go", ZaiController, :create_opencode_go
+    post "/zai/keys/mistral", ZaiController, :create_mistral
+    post "/zai/keys/vibe", ZaiController, :create_vibe
+    post "/zai/keys/numes", ZaiController, :create_numes
+    post "/zai/keys/freebuff", ZaiController, :create_freebuff
+    post "/zai/keys/omniroute", ZaiController, :create_omniroute
+    patch "/zai/keys/:id", ZaiController, :update
+    delete "/zai/keys/:id", ZaiController, :delete
 
     # Scheduled prompts (ClaudiverseServer.Schedules)
     get "/schedules", ScheduleController, :index
@@ -224,6 +271,6 @@ defmodule ClaudiverseServerWeb.Router do
     post "/forum/handoff/set", ForumController, :handoff_set
     get "/forum/handoffs", ForumController, :handoffs
     get "/forum/handoff/:role", ForumController, :handoff_get
-
+    put "/forum/handoff/:role", ForumController, :handoff_update
   end
 end

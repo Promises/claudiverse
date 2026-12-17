@@ -18,7 +18,11 @@
     {"id": "claude-opus-4-1", "label": "Opus 4.1", "family": "opus", "one_m": false, "accepts_1m_suffix": false, "since": null, "older": true},
     {"id": "claude-sonnet-4-6", "label": "Sonnet 4.6", "family": "sonnet", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": true},
     {"id": "claude-sonnet-4-5", "label": "Sonnet 4.5", "family": "sonnet", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": true},
-    {"id": "claude-sonnet-4-0", "label": "Sonnet 4", "family": "sonnet", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": true}
+    {"id": "claude-sonnet-4-0", "label": "Sonnet 4", "family": "sonnet", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": true},
+    {"id": "glm-5.4", "label": "GLM-5.4 (Z.ai)", "family": "glm", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": false},
+    {"id": "glm-5.3", "label": "GLM-5.3 (Z.ai)", "family": "glm", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": false},
+    {"id": "glm-5.3-flash", "label": "GLM-5.3 Flash (Z.ai)", "family": "glm", "one_m": false, "accepts_1m_suffix": true, "since": null, "older": false},
+    {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "family": "deepseek", "one_m": false, "accepts_1m_suffix": false, "since": null, "older": false}
   ],
   "aliases": [
     {"id": "default", "label": "Default"},

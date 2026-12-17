@@ -6,6 +6,8 @@
 
 .header {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   align-items: center;
   justify-content: space-between;
   padding: 16px 24px;
@@ -21,6 +23,7 @@
 
 .headerRight {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }

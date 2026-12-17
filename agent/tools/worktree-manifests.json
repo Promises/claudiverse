@@ -1,0 +1,81 @@
+{
+  "lorem-fleet": {
+    "_why": "cv-fleet-lorem-fleet.sh 9b/9c. The gitignored build inputs a fresh worktree cannot build without (toolchain, SDK libs, extracted/, splat's macro.inc), and the MCP approval without which the first worker hung ~20 min. NEVER build/ wholesale: a stale build/<region>/obj .o can fake a pass.",
+    "detect": [
+      "going-decompiled/config"
+    ],
+    "clone": [
+      "tools/ee/cc",
+      "tools/ee/sdk-lib",
+      "extracted",
+      "going-decompiled/build/usa/include",
+      "going-decompiled/build/eu/include",
+      "tools/objdiff-cli-*"
+    ],
+    "write": {
+      ".claude/settings.local.json": {
+        "enableAllProjectMcpServers": true
+      }
+    },
+    "verify": [
+      "tools/ee/cc/lib/gcc-lib/ee/2.9-ee-991111/cc1.exe",
+      "going-decompiled/build/usa/include/macro.inc"
+    ]
+  },
+  "ipsum-fleet": {
+    "_why": "The files ipsum-api keeps out of git (.git/info/exclude) that seats rely on: the charter and specs (a worktree ran WITHOUT CLAUDE.md, and AUTH-DETAILS.md blocked a pilot, #32822), and the PHP/JS dependencies. Never storage/ or logs/: runtime state.",
+    "detect": [
+      "src/modules/bookingfrontend"
+    ],
+    "clone": [
+      "CLAUDE.md",
+      "CLAUDE-*.md",
+      "AUTH-DETAILS.md",
+      ".mcp.json",
+      "BOOKING_APPLICATION_SPECIFICATION.md",
+      "DOCUMENT_*.md",
+      "reference",
+      "doc/design",
+      "fleet",
+      "vendor",
+      "node_modules",
+      "src/WebSocket/node/node_modules"
+    ],
+    "write": {
+      ".claude/settings.local.json": {
+        "enableAllProjectMcpServers": true
+      }
+    },
+    "verify": [
+      "CLAUDE.md",
+      "vendor/autoload.php"
+    ]
+  },
+  "norgips-tools": {
+    "_why": "tools.norgips.com (norgips fleet, 2026-10-25). The host-side checks (npm test/typecheck/lint/prettier in client/) need client/node_modules; the dev stack builds its own in the container. Never docker-compose.override.yaml: a worktree's own stack gets its own override (container name and port).",
+    "detect": [
+      "client/lib/features.ts"
+    ],
+    "clone": [
+      "client/node_modules"
+    ],
+    "write": {},
+    "verify": [
+      "client/node_modules/.bin/vitest"
+    ]
+  },
+  "norgips-produktvelger": {
+    "_why": "Norgips-Produktvelger (norgips fleet, 2026-10-25). server/ is an npm workspace (common/*, services/*): its dependencies are in server/node_modules, plus the core's own. The old Next 12 client runs in its container, so its host deps are not cloned.",
+    "detect": [
+      "server/services/core/src"
+    ],
+    "clone": [
+      "server/node_modules",
+      "server/services/core/node_modules"
+    ],
+    "write": {},
+    "verify": [
+      "server/node_modules/.bin/jest"
+    ]
+  }
+}

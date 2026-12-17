@@ -48,4 +48,27 @@ defmodule ClaudiverseServer.SessionReuseTest do
     assert {:ok, %Session{id: id}} = register(user)
     refute id == theirs.id
   end
+
+  test "a profile start adopts its own row, not a newer running row of the same title from another folder" do
+    user = user_fixture()
+    since = NaiveDateTime.utc_now() |> NaiveDateTime.add(-60) |> NaiveDateTime.truncate(:second)
+    own = session_fixture(user, %{title: "claudiverse-desktop", claude_session_id: @conv, status: :running, host: "m5", working_directory: "/w/lorem-project"})
+    # Newer, the same title (it inherited the title), another folder and conversation.
+    other = session_fixture(user, %{title: "claudiverse-desktop", claude_session_id: "ff85031f-other", status: :running, host: "m5", working_directory: "/w/oneplus-6"})
+
+    assert {:ok, %{id: id}} =
+             Sessions.adopt_started_seat(user.id, "m5", "claudiverse-desktop", since,
+               %{working_directory: "/w/lorem-project", conversation_id: @conv, profile_id: 5})
+
+    assert id == own.id
+    assert %{conversation_id: nil, profile_id: nil, claude_session_id: "ff85031f-other"} = Repo.get!(Session, other.id)
+  end
+
+  test "control: with one row of the title and no folder known, it is adopted as before" do
+    user = user_fixture()
+    since = NaiveDateTime.utc_now() |> NaiveDateTime.add(-60) |> NaiveDateTime.truncate(:second)
+    only = session_fixture(user, %{title: "seat", status: :running, host: "m5"})
+    assert {:ok, %{id: id}} = Sessions.adopt_started_seat(user.id, "m5", "seat", since, %{})
+    assert id == only.id
+  end
 end

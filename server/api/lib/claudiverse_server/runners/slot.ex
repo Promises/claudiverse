@@ -14,6 +14,9 @@ defmodule ClaudiverseServer.Runners.Slot do
     field :state, :string
     field :host, :string
     field :lane, :string
+    # The forum channel a forum-sourced slot claims from (Forum.UnclaimedWatch).
+    field :channel, :string
+    field :task_source, :string
     field :beating_since, :utc_datetime
     field :last_seen_at, :utc_datetime
 

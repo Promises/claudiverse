@@ -17,11 +17,17 @@
 //            kept here (lib/runtimes.mjs): install one from npm, switch a
 //            runtime's `current` link to it. Install and activate only where
 //            this machine's config says "allow_remote_updates": true.
+//   prepare_reboot / reopen_seats / reboot_status — the safe reboot
+//            (lib/reboot.mjs): write down every seat and runner slot, and
+//            start them again after a reboot, on their own conversations.
 //
 // It also runs the LOCAL RELAY when the config sets "relay_port" (lib/relay.mjs):
-// a plain `claude` here points at http://127.0.0.1:<port> and its requests run
-// on the account pool through the server's proxy, falling back to Anthropic
-// directly (the session's own login) whenever the server can't serve them.
+// a plain `claude` here points at http://127.0.0.1:<port>, a pooled seat
+// cv-spawn starts at http://127.0.0.1:<port>/seat/<title>, and their requests
+// run on the account pool through the server's proxy, falling back to
+// Anthropic directly whenever the server can't serve them: on the pool's own
+// access tokens, pulled over this channel (lib/poolsync.mjs; pulled only,
+// never refreshed, kept in memory only), else a login of their own.
 //            remove is always accepted (it only narrows); add ONLY if this
 //            machine's own config says "allow_remote_roots": true.
 // This file holds no secrets; everything comes from the per-machine config
@@ -42,17 +48,21 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { createRelay } from "./lib/relay.mjs";
+import { createPoolSync } from "./lib/poolsync.mjs";
 import { CYCLE, footerMode, dialogOpen } from "./lib/mode.mjs";
 import { sessionRecords, matchSeat, runnerSlots, runnerWorker, sameStart, statStart, tmuxSession, tmuxNames } from "./lib/adopt.mjs";
-import { idleProblem, unsentPrompt, readClaudeArgv, readClaudeEnv, rebuildArgs, capProblem, resumeCommand } from "./lib/restart.mjs";
+import { idleProblem, unsentPrompt, readClaudeArgv, readClaudeEnv, rebuildArgs, capProblem, paceProblem, resumeCommand } from "./lib/restart.mjs";
 import { piRuntime, piFlags, piEnv, realRoots, listDirs, resolveInRoots, checkSpawn, checkResume, checkStopTitle, findTranscript, addRoot, removeRoot, Refusal,
          machineChoices, checkProfile, mcpConfigFor, isTrusted, trustKey, withTrust, setupDone, withSetupDone, spawnRuntime,
-         spawnChoices, spawnFlags } from "./lib/rules.mjs";
+         spawnChoices, spawnFlags, listSystemPrompts } from "./lib/rules.mjs";
 import { modVersion } from "./lib/modversion.mjs";
+import { takeList, rollingStep, bootCheck, reopen as reopenList, reopenReport, summary as rebootSummary, brief as rebootBrief, offered,
+         listStore, runnerProcesses, darwinBootTime, linuxBootTime } from "./lib/reboot.mjs";
+import { discoverRepos, maintainWorktrees } from "./lib/worktrees.mjs";
 import { install as installRuntime, activate as activateRuntime, activeVersion, installed as installedRuntimes, linkPath, DEFAULT_DIR as RUNTIMES_DIR,
          RuntimeError } from "./lib/runtimes.mjs";
 
-const VERSION = "0.17.0";
+const VERSION = "0.23.0";
 const CONFIG_PATH = process.env.CLAUDIVERSE_HOST_AGENT_CONFIG || path.join(os.homedir(), ".config/claudiverse/host-agent.json");
 
 function log(...a) {
@@ -288,7 +298,7 @@ async function launchProfile({ p, argv, sessionId, configDir, mcpFile, mcpBody }
 // and config dir, the folder trusted so no dialog waits); else on `bin`.
 async function startPlain(seat) {
   // A pi seat: cv-spawn --runtime pi on this machine's pi binary and model.
-  if (seat.runtime === "pi") return startSeat({ ...seat, bin: PI.bin, extra: piFlags(PI, seat), carryEnv: piEnv(PI) });
+  if (seat.runtime === "pi") return startSeat({ ...seat, bin: PI.bin, extra: piFlags(PI, seat), carryEnv: piEnv(PI, seat.model) });
   const rt = SPAWN_RUNTIME;
   if (!rt) return startSeat({ ...seat, flags: spawnFlags(null, seat) });
   const argv = ["--origin", "spawn"];
@@ -307,14 +317,17 @@ async function startPlain(seat) {
 // started (spawn, resume, a profile, a restart) that still run in tmux: not a
 // runner's workers, not seats started by hand, and not seats it started
 // before it was itself restarted.
-async function startPreflight({ title, dir, sessionId, configDir = cfg.claude_config_dir, bin = null, paced = true, replacing = null, freeing = null, taking = 0 }) {
+// `capped` false: a reboot's reopen, which brings back seats that ran before,
+// adds nothing, and must not stop at the tenth (the M5 ran 40).
+async function startPreflight({ title, dir, sessionId, configDir = cfg.claude_config_dir, bin = null, paced = true, capped = true, replacing = null, freeing = null, taking = 0 }) {
   if (sessionId && !findTranscript(configDir, dir, sessionId))
     throw new Refusal("not_found", `nothing to resume: conversation ${sessionId} does not exist here (a seat that never had a turn has none)`);
   // A restart is not a new seat: it is not paced (the server runs a bulk
   // restart one seat at a time, each waiting for the last).
-  if (paced && Date.now() - lastSpawnAt < cfg.min_interval_s * 1000) throw new Refusal("limit", `at most one spawn per ${cfg.min_interval_s} s`);
+  const pace = paceProblem({ paced, last: lastSpawnAt, now: Date.now(), minS: cfg.min_interval_s });
+  if (pace) throw new Refusal("limit", pace);
   for (const t of spawned) if (!(await tmuxHas(t))) spawned.delete(t);
-  const cap = capProblem(spawned, replacing, cfg.max_seats, taking);
+  const cap = capped ? capProblem(spawned, replacing, cfg.max_seats, taking) : null;
   if (cap) throw new Refusal("limit", cap);
   if (title !== freeing && (await tmuxHas(title))) throw new Refusal("bad_request", `a seat named ${title} already runs here`);
   if (!fs.existsSync(cfg.cv_spawn)) throw new Refusal("error", `cv-spawn is not at ${cfg.cv_spawn}`);
@@ -327,11 +340,30 @@ async function startPreflight({ title, dir, sessionId, configDir = cfg.claude_co
   }
 }
 
+// Titles being started now, between the duplicate-title check and the tmux
+// session cv-spawn creates. Two starts of one title can overlap since the
+// safe reboot: a reopen starts four seats at once while the server's profile
+// autostart asks for the same profile's seat, and both would pass the
+// has-session check before either session exists.
+const starting = new Set();
+
 // spawn, resume and start_profile share everything but the checks and the
 // cv-spawn flags. A profile brings its own binary and flags (`bin`, `extra`)
-// in place of the machine's spawn defaults.
-async function startSeat({ dir, title, mode, prompt, sessionId, bin, extra, flags = [], configDir = cfg.claude_config_dir, carryEnv = {}, paced = true, replacing = null }) {
-  await startPreflight({ title, dir, sessionId, configDir, bin: extra ? bin : cfg.bin, paced, replacing });
+// in place of the machine's spawn defaults. `count` false: the seat does not
+// count under max_seats (a reopened seat this agent had not started).
+async function startSeat({ dir, title, mode, prompt, sessionId, bin, extra, flags = [], configDir = cfg.claude_config_dir, carryEnv = {}, paced = true, capped = true, count = true, replacing = null }) {
+  await startPreflight({ title, dir, sessionId, configDir, bin: extra ? bin : cfg.bin, paced, capped, replacing });
+  // Checked and claimed with no await between: the check above awaited tmux.
+  if (starting.has(title)) throw new Refusal("bad_request", `a seat named ${title} already runs here (it is being started)`);
+  starting.add(title);
+  try {
+    return await launchSeat({ dir, title, mode, prompt, sessionId, bin, extra, flags, carryEnv, count });
+  } finally {
+    starting.delete(title);
+  }
+}
+
+async function launchSeat({ dir, title, mode, prompt, sessionId, bin, extra, flags, carryEnv, count }) {
   lastSpawnAt = Date.now();
 
   const argv = [dir, "--title", title, "--mode", mode];
@@ -348,7 +380,10 @@ async function startSeat({ dir, title, mode, prompt, sessionId, bin, extra, flag
   // The seat gets THIS machine's ordinary seat token — never anything the
   // server sent — and none of the agent's own opt-ins (notify, fleet).
   const env = { ...process.env, ...carryEnv, CLAUDIVERSE_URL: cfg.server, CLAUDIVERSE_TOKEN: cfg.seat_token };
-  for (const k of ["CLAUDIVERSE_NOTIFY", "CLAUDIVERSE_FLEET", "CLAUDIVERSE_ORIGIN", "CLAUDIVERSE_HOST_AGENT_CONFIG"]) delete env[k];
+  for (const k of ["CLAUDIVERSE_NOTIFY", "CLAUDIVERSE_FLEET", "CLAUDIVERSE_ORIGIN", "CLAUDIVERSE_HOST_AGENT_CONFIG", "CV_SPAWN_RELAY_PORT"]) delete env[k];
+  // A pooled seat goes through this agent's relay while it answers (cv-spawn
+  // probes it): the config path above is not passed on, the port is.
+  if (Number.isInteger(cfg.relay_port) && cfg.relay_port > 0) env.CV_SPAWN_RELAY_PORT = String(cfg.relay_port);
 
   log(`${sessionId ? `resume ${sessionId} as` : "spawn"} ${title} in ${dir} (mode ${mode})`);
   const r = await run(cfg.cv_spawn, argv, { env });
@@ -365,7 +400,7 @@ async function startSeat({ dir, title, mode, prompt, sessionId, bin, extra, flag
     await run("tmux", ["kill-session", "-t", `=${title}`]);
     throw new Refusal("spawn_failed", `${title} exited within ${SURVIVE_MS / 1000} s of starting`);
   }
-  spawned.add(title);
+  if (count) spawned.add(title);
   return { title };
 }
 
@@ -592,7 +627,7 @@ async function releaseSeat(args) {
 
 // --- restart (lib/restart.mjs) ----------------------------------------------------------
 //
-// restart_seat {session_id, conversation_id?, title, fleet?, mode?, profile?}:
+// restart_seat {session_id, conversation_id?, title, fleet?, mode?, profile?, force?}:
 // a running, idle seat is stopped cleanly and started again on the same
 // conversation, in the same folder, under the same title, with what its
 // process was started with (model, effort, every MCP config, its other options
@@ -659,8 +694,14 @@ async function restartPlan(a) {
   await resolveInRoots(r.cwd, roots);
   if (runnerWorker(title, runnerSlots((await run("ps", ["-axo", "args="])).stdout)))
     throw new Refusal("runner", `${title} is a worker of a cv-runner slot here; its runner stops and starts it`);
-  const busy = await notIdle(r, title);
-  if (busy) throw new Refusal("busy", busy);
+  // force skips this as it skips restart_seat's re-check below: the plan is
+  // checked first, so a forced restart of a busy seat (the case "Restart
+  // anyway" exists for) was refused here as busy. MEASURED 2026-11-10:
+  // norgips-pm, mid-turn, "it is busy" with force set.
+  if (a.force !== true) {
+    const busy = await notIdle(r, title);
+    if (busy) throw new Refusal("busy", busy);
+  }
 
   const inTmux = Boolean(recordPane(r.tmux));
   const rt = SPAWN_RUNTIME;
@@ -695,7 +736,7 @@ async function restartPlan(a) {
       if (fs.readFileSync(rt.oauthTokenFile, "utf8").trim() === ce.oauthToken.trim()) tokenFile = rt.oauthTokenFile;
     } catch {}
   }
-  const b = rebuildArgs(cl, ce, { live: MODE_OK(a.mode) ? a.mode : null, fleet: a.fleet, tokenFile });
+  const b = rebuildArgs(cl, ce, { live: MODE_OK(a.mode) ? a.mode : null, fleet: a.fleet, tokenFile, loginFile: rt?.oauthTokenFile ?? null, poolDefault: rt?.pooled === true });
   const bin = rt?.bin || cfg.bin || "claude";
   await startPreflight({ title, dir: r.cwd, sessionId: r.sessionId, configDir, bin, paced: false, replacing: title, freeing, taking });
   return { ...base, via: "spawn", target_version: rt ? (cfg.runtimes?.[rt.name]?.version ?? null) : null,
@@ -723,8 +764,14 @@ async function restartSeat(a) {
   } catch {
     throw new Refusal("process_changed", `${plan.title}'s session record went away; look again`);
   }
-  const busy = await notIdle(now, plan.title);
-  if (busy) throw new Refusal("busy", busy);
+  // force (the app's "Restart anyway", one seat, operator 2026-11-05): no idle
+  // check. Its running turn, background tasks, an open dialog or unsent prompt
+  // text are lost; the conversation comes back all the same.
+  const force = a.force === true;
+  if (!force) {
+    const busy = await notIdle(now, plan.title);
+    if (busy) throw new Refusal("busy", busy);
+  }
 
   const gone = async (ms) => {
     for (let t = 0; t < ms; t += 200) {
@@ -733,8 +780,10 @@ async function restartSeat(a) {
     }
     return !pidAlive(r.pid);
   };
-  log(`restart ${plan.title}: stopping pid ${r.pid} (${r.version ?? "?"}, ${plan.inTmux ? `tmux ${r.tmux}` : "a plain terminal"})`);
-  if (plan.inTmux) {
+  log(`restart ${plan.title}: ${force ? "FORCED, " : ""}stopping pid ${r.pid} (${r.version ?? "?"}, ${plan.inTmux ? `tmux ${r.tmux}` : "a plain terminal"})`);
+  // A busy prompt does not take a typed /exit; a forced stop is a SIGTERM,
+  // which Claude Code ends cleanly on (its conversation is saved).
+  if (plan.inTmux && !force) {
     const k = await run("tmux", ["send-keys", "-t", recordPane(r.tmux), "/exit", "Enter"]);
     if (k.code !== 0) throw new Refusal("error", `tmux send-keys failed: ${k.stderr.trim()}`);
   } else {
@@ -780,6 +829,240 @@ async function restartSeat(a) {
   log(`restart ${plan.title}: ${plan.action === "adopt" ? "adopted into tmux" : "started again"} on ${plan.target_version ?? "the default runtime"}`);
   return { ...publicPlan(plan), stopped: r.pid, killed, session_id: r.sessionId.toLowerCase(), note };
 }
+
+// --- safe reboot (lib/reboot.mjs) ------------------------------------------------------
+//
+// prepare_reboot {}: write down every seat and runner slot as the PREPARED
+//   list; answers its summary (names and flags, never a value).
+// reopen_seats {taken_at?}: start again what the recoverable list (an
+//   unexpected reboot's) holds; `taken_at`, when given, must be the list the
+//   app showed. Answers each seat's and runner's outcome.
+// reboot_status {}: what the join reports as "reboot".
+// After a prepared reboot the agent reopens by itself, before it connects.
+
+const REBOOT_DIR = path.join(os.homedir(), ".claudiverse", "reboot");
+const rebootStore = listStore(REBOOT_DIR);
+const ROLLING_MS = 60_000;
+
+// The machine's boot, in ms since the epoch, or null.
+async function bootTime() {
+  if (process.platform === "linux") {
+    try {
+      return linuxBootTime(fs.readFileSync("/proc/stat", "utf8"));
+    } catch {
+      return null;
+    }
+  }
+  const r = await run("sysctl", ["-n", "kern.boottime"]);
+  return r.code === 0 ? darwinBootTime(r.stdout) : null;
+}
+
+// Every pid's start, as processStart reads one, in one `ps` on macOS: the
+// rolling list reads them every minute.
+async function processStarts(pids) {
+  const out = new Map();
+  if (process.platform === "linux") {
+    for (const pid of pids) out.set(pid, await processStart(pid));
+    return out;
+  }
+  const r = await run("ps", ["-axo", "pid=,lstart="], { env: { ...process.env, TZ: "UTC" } });
+  for (const line of r.stdout.split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
+    if (m) out.set(Number(m[1]), m[2]);
+  }
+  return out;
+}
+
+// A process's argv and environment never change, so they are read once per
+// process (pid and start), not every minute: on macOS each read is a python3.
+const launchCache = new Map();
+async function cachedLaunch(pid, start) {
+  const key = `${pid}:${start}`;
+  if (!launchCache.has(key)) launchCache.set(key, await procLaunch(pid));
+  return launchCache.get(key);
+}
+
+// A runner's working folder: /proc on Linux, lsof on macOS.
+async function processCwd(pid) {
+  if (process.platform === "linux") {
+    try {
+      return fs.readlinkSync(`/proc/${pid}/cwd`);
+    } catch {
+      return null;
+    }
+  }
+  const r = await run("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]);
+  const line = r.stdout.split("\n").find((l) => l.startsWith("n/"));
+  return line ? line.slice(1) : null;
+}
+
+// The runtime token file holding exactly `token`, as restart_seat matches a
+// seat's login: a token in no known file is never written down by the list's
+// start (it comes back on its config dir's own login).
+function tokenFileFor(token) {
+  for (const r of Object.values(cfg.runtimes || {})) {
+    const f = r?.oauth_token_file;
+    if (typeof f !== "string" || !path.isAbsolute(f)) continue;
+    try {
+      if (fs.readFileSync(f, "utf8").trim() === token.trim()) return f;
+    } catch {}
+  }
+  return null;
+}
+
+async function rebootListOf(kind) {
+  const starts = new Map();
+  const boot = await bootTime();
+  return takeList(kind, {
+    records: () => sessionRecords(configDirs()),
+    processStarts: async (pids) => {
+      const m = await processStarts(pids);
+      for (const [k, v] of m) starts.set(k, v);
+      return m;
+    },
+    alive: pidAlive,
+    ps: async () => (await run("ps", ["-axo", "pid=,args="])).stdout,
+    launch: async (pid) => {
+      if (!starts.has(pid)) starts.set(pid, (await processStarts([pid])).get(pid) ?? null);
+      return cachedLaunch(pid, starts.get(pid));
+    },
+    cwd: processCwd,
+    paneSession: async (pane) => {
+      const r = await run("tmux", ["display-message", "-p", "-t", pane, "#{session_name}"]);
+      return r.code === 0 ? r.stdout.trim() : null;
+    },
+    tmuxSessions: async () => tmuxNames(await run("tmux", ["list-sessions", "-F", "#{session_name}"])),
+    inRoots: async (dir) => resolveInRoots(dir, roots).then(() => null, (e) => e.message),
+    liveMode: (title) => reportedModes[title] ?? null,
+    counted: (title) => spawned.has(title),
+    tokenFileFor,
+    loginFile: SPAWN_RUNTIME?.oauthTokenFile ?? null,
+    defaultBin: SPAWN_RUNTIME?.bin || cfg.bin || "claude",
+    host: cfg.name,
+    version: VERSION,
+    now: () => Date.now(),
+    bootTime: boot,
+  });
+}
+
+// The rolling list: every minute, written only when it changed. Stopped on
+// SIGTERM: at a shutdown the seats are being killed around the agent, and a
+// list taken then would hold half of them.
+let rollingStopped = false;
+let rollingBusy = false;
+async function rollingPass() {
+  if (rollingStopped || rollingBusy) return;
+  rollingBusy = true;
+  try {
+    const list = await rebootListOf("rolling");
+    // Pids gone since: their launches are not read again.
+    const live = new Set([...list.seats.map((s) => s.pid), ...list.runners.map((r) => r.pid)]);
+    for (const k of launchCache.keys()) if (!live.has(Number(k.split(":")[0]))) launchCache.delete(k);
+    if (!rollingStopped && rollingStep(rebootStore, list)) log(`reboot list: ${list.seats.length} seats, ${list.runners.length} runners`);
+  } catch (e) {
+    log("reboot list failed:", e.message);
+  } finally {
+    rollingBusy = false;
+  }
+}
+
+let reopening = null; // the list being reopened now (one at a time)
+
+function rebootStatus() {
+  const now = Date.now();
+  const rec = rebootStore.read("recoverable");
+  const prep = rebootStore.read("prepared");
+  const last = rebootStore.read("reopened");
+  return {
+    recoverable: offered(rec, now) ? rebootBrief(rec) : null,
+    prepared: prep ? rebootBrief(prep) : null,
+    last_reopen: last ? { ...last, format: undefined, checked_at: undefined } : null,
+    reopening: reopening ? rebootBrief(reopening) : null,
+  };
+}
+
+const sendRebootStatus = () => send("reboot_status", rebootStatus());
+
+async function prepareReboot() {
+  const list = await rebootListOf("prepared");
+  rebootStore.write("prepared", list);
+  log(`prepared a reboot: ${list.seats.length} seats (${list.seats.filter((x) => x.busy).length} mid-turn), ${list.runners.length} runners, ${list.workers} runner workers left to their runners`);
+  sendRebootStatus();
+  return rebootSummary(list);
+}
+
+// Reopen `list`, already consumed (in reopening.json): never twice.
+async function reopenNow(list) {
+  reopening = list;
+  log(`reopening the ${list.kind} list from ${new Date(list.taken_at).toISOString()}: ${list.seats.length} seats, ${list.runners.length} runners`);
+  try {
+    const results = await reopenList(list, {
+      tmuxHas,
+      inRoots: async (dir) => resolveInRoots(dir, roots).then(() => null, (e) => e.message),
+      transcript: (configDir, dir, id) => Boolean(findTranscript(configDir, dir, id)),
+      // reopen() asks for it unpaced and outside the cap: these seats ran
+      // before. A seat this agent had started counts again; one started by
+      // hand does not.
+      startSeat,
+      runnerRunning: async (slot) => runnerProcesses((await run("ps", ["-axo", "pid=,args="])).stdout).some((p) => p.slot === slot),
+      writeEnvFile: (slot, text) => {
+        const dir = path.join(REBOOT_DIR, "env");
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const f = path.join(dir, `${slot}.${process.pid}.env`);
+        fs.writeFileSync(f, text, { mode: 0o600 });
+        fs.chmodSync(f, 0o600);
+        return f;
+      },
+      removeFile: (f) => fs.rmSync(f, { force: true }),
+      run,
+      sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
+    });
+    const report = reopenReport(list, results, Date.now());
+    rebootStore.write("reopened", report);
+    rebootStore.remove("reopening");
+    for (const x of [...results.seats, ...results.runners]) if (x.outcome !== "started") log(`reopen ${x.title || x.slot}: ${x.outcome}: ${x.reason}`);
+    log(`reopened: seats ${JSON.stringify(report.counts.seats)}, runners ${JSON.stringify(report.counts.runners)}`);
+    return report;
+  } finally {
+    reopening = null;
+  }
+}
+
+async function reopenSeats(a) {
+  if (reopening) throw new Refusal("busy", "a reopen is already running here");
+  const list = rebootStore.read("recoverable");
+  if (!offered(list, Date.now())) throw new Refusal("not_found", "there is no recoverable list here (none, or older than a day)");
+  if (a?.taken_at != null && a.taken_at !== new Date(list.taken_at).toISOString())
+    throw new Refusal("process_changed", "the recoverable list is not the one you saw; look again");
+  rebootStore.move("recoverable", "reopening");
+  try {
+    return await reopenNow(list);
+  } finally {
+    sendRebootStatus();
+  }
+}
+
+// At start: was the machine rebooted since a list was taken? A prepared
+// list is reopened here, before the agent connects; an unexpected reboot's
+// is only offered. Then the rolling list starts.
+async function rebootAtStart() {
+  const boot = await bootTime();
+  if (!boot) log("cannot read this machine's boot time: no reboot list is reopened or offered");
+  try {
+    const c = boot ? bootCheck(rebootStore, { bootTime: boot, now: Date.now() }) : { action: "none", notes: [] };
+    for (const n of c.notes) log(`reboot: ${n}`);
+    if (c.action === "reopen") await reopenNow(c.list);
+  } catch (e) {
+    log("reboot check failed:", e.message);
+  }
+  setInterval(rollingPass, ROLLING_MS);
+  setTimeout(rollingPass, 5_000);
+}
+
+process.on("SIGTERM", () => {
+  rollingStopped = true;
+  process.exit(0);
+});
 
 // The desktop's whitelist edits. The config file is the record, and the
 // watcher below re-joins with the new list, so the app sees the change.
@@ -855,7 +1138,7 @@ async function handle(op, args) {
   if (op === "runtime_install") return runtimeInstall(args);
   if (op === "runtime_activate") return runtimeActivate(args);
   if (op === "ls") return listDirs(args?.path || "", roots);
-  if (op === "spawn") return startPlain(await checkSpawn(args || {}, roots, undefined, PI !== null));
+  if (op === "spawn") return startPlain(await checkSpawn(args || {}, roots, undefined, PI));
   if (op === "resume") return startPlain(await checkResume(args || {}, roots));
   if (op === "start_profile") return startProfile(args || {});
   if (op === "stop") return stopSeat(args || {});
@@ -865,6 +1148,9 @@ async function handle(op, args) {
   if (op === "interrupt") return interruptSeat(args || {});
   if (op === "restart_plan") return publicPlan(await restartPlan(args || {}));
   if (op === "restart_seat") return restartSeat(args || {});
+  if (op === "prepare_reboot") return prepareReboot();
+  if (op === "reopen_seats") return reopenSeats(args || {});
+  if (op === "reboot_status") return rebootStatus();
   throw new Refusal("bad_request", `unknown op ${op}`);
 }
 
@@ -887,6 +1173,23 @@ function send(event, payload, jr = joinRef, t = topic) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify([jr, String(++ref), t, event, payload]));
 }
 
+// A push the server replies to (phx_reply with the push's ref): its response,
+// or a rejection on refusal, timeout or disconnect. The reply is handed back
+// as is and never logged (pool_tokens carries access tokens).
+const awaiting = new Map(); // ref -> { resolve, reject, timer }
+function ask(event, payload, timeoutMs = 30_000) {
+  if (ws?.readyState !== WebSocket.OPEN || !joinRef) return Promise.reject(new Error("not connected"));
+  const r = String(++ref);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      awaiting.delete(r);
+      reject(new Error(`no reply to ${event} in ${timeoutMs / 1000} s`));
+    }, timeoutMs);
+    awaiting.set(r, { resolve, reject, timer });
+    ws.send(JSON.stringify([joinRef, r, topic, event, payload]));
+  });
+}
+
 function connect() {
   const url = cfg.server.replace(/^http/, "ws").replace(/\/$/, "") + `/socket/websocket?vsn=2.0.0&token=${encodeURIComponent(cfg.host_token)}`;
   ws = new WebSocket(url);
@@ -896,9 +1199,11 @@ function connect() {
     joinRef = String(++ref);
     const jr = joinRef;
     const live = await liveSeats().catch(() => null);
+    const prompts = await piSystemPrompts();
     // A socket that closed or rejoined meanwhile is not this join's.
     if (jr !== joinRef || ws?.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify([joinRef, joinRef, topic, "phx_join", { roots, version: VERSION, remote_roots: remoteAllowed(), ...machineChoices(cfg, readCatalog()), spawn: spawnChoices(SPAWN_RUNTIME, cfg.runtimes?.[SPAWN_RUNTIME?.name]?.version, PI !== null), ...(live ? { live_seats: live } : {}) }]));
+    joinedPrompts = JSON.stringify(prompts);
+    ws.send(JSON.stringify([joinRef, joinRef, topic, "phx_join", { roots, version: VERSION, remote_roots: remoteAllowed(), ...machineChoices(cfg, readCatalog()), spawn: spawnChoices(SPAWN_RUNTIME, cfg.runtimes?.[SPAWN_RUNTIME?.name]?.version, PI, prompts ?? []), ...(live ? { live_seats: live } : {}), reboot: rebootStatus() }]));
     clearInterval(heartbeat);
     heartbeat = setInterval(() => send("heartbeat", {}, null, "phoenix"), 30_000);
   });
@@ -913,9 +1218,17 @@ function connect() {
     const [, , t, event, payload] = frame;
     if (t !== topic) return;
 
-    if (event === "phx_reply" && payload?.status === "ok" && frame[1] === joinRef) {
+    // A reply to ask(): before the join's own, whose error branch logs the payload.
+    if (event === "phx_reply" && awaiting.has(frame[1])) {
+      const w = awaiting.get(frame[1]);
+      awaiting.delete(frame[1]);
+      clearTimeout(w.timer);
+      if (payload?.status === "ok") w.resolve(payload.response);
+      else w.reject(new Error(`refused: ${payload?.response?.reason || payload?.status || "no status"}`));
+    } else if (event === "phx_reply" && payload?.status === "ok" && frame[1] === joinRef) {
       log(`online as ${topic} (roots: ${roots.join(", ")})`);
       reportedModes = {};
+      poolSync?.syncOnce();
     } else if (event === "phx_reply" && payload?.status === "error") {
       log(`join refused: ${JSON.stringify(payload.response)} — check host_token and name`);
     } else if (event === "phx_close" || event === "phx_error") {
@@ -934,6 +1247,11 @@ function connect() {
 
   ws.addEventListener("close", () => {
     clearInterval(heartbeat);
+    for (const [r, w] of awaiting) {
+      clearTimeout(w.timer);
+      w.reject(new Error("disconnected"));
+      awaiting.delete(r);
+    }
     log(`disconnected; reconnecting in ${backoff / 1000} s`);
     setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 30_000);
@@ -973,6 +1291,41 @@ setInterval(() => {
   }
 }, 5000);
 
+// The pi system prompts a New seat may pick (pi.system_prompts_dir), read
+// fresh; null when the folder could not be read (logged): the join then
+// offers none, and the re-scan below keeps what was offered until a read
+// succeeds. A spawn checks its choice against the folder itself (checkSpawn).
+async function piSystemPrompts() {
+  if (!PI) return [];
+  try {
+    return await listSystemPrompts(PI.systemPromptsDir);
+  } catch (e) {
+    log(`cannot list pi system prompts in ${PI.systemPromptsDir}: ${e.message}`);
+    return null;
+  }
+}
+
+// Prompts added or removed while the agent runs: re-join so the app's
+// New-seat list follows the folder. Polling, as for the config above.
+let joinedPrompts = null;
+let scanningPrompts = false;
+if (PI) {
+  setInterval(async () => {
+    if (scanningPrompts || joinedPrompts === null || ws?.readyState !== WebSocket.OPEN) return;
+    scanningPrompts = true;
+    try {
+      const now = await piSystemPrompts();
+      if (now && JSON.stringify(now) !== joinedPrompts) {
+        log(`pi system prompts now ${now.join(", ") || "(none)"}; re-joining`);
+        joinedPrompts = null; // once: the next join sets it again
+        ws?.close();
+      }
+    } finally {
+      scanningPrompts = false;
+    }
+  }, 10_000);
+}
+
 // A catalog edit changes what profiles may choose here: re-join so the
 // server's host list (the desktop's menus) shows it.
 fs.watchFile(cfg.mcp_catalog, { interval: 2000 }, () => {
@@ -981,13 +1334,64 @@ fs.watchFile(cfg.mcp_catalog, { interval: 2000 }, () => {
 });
 
 // The local relay (opt-in): loopback only, so nothing on the network reaches it.
+let poolSync = null;
 if (Number.isInteger(cfg.relay_port) && cfg.relay_port > 0) {
-  const relay = createRelay({ server: cfg.server.replace(/\/$/, ""), token: cfg.seat_token, machine: cfg.name, log });
+  // A pool-only plain session's login when a request must go direct (relay.mjs):
+  // the config's "relay_fallback_token_file", read at use so a renewed token counts.
+  const fallbackToken = () => {
+    if (!cfg.relay_fallback_token_file) return null;
+    try {
+      return fs.readFileSync(cfg.relay_fallback_token_file.replace(/^~(?=\/)/, os.homedir()), "utf8").trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  const relay = createRelay({ server: cfg.server.replace(/\/$/, ""), token: cfg.seat_token, machine: cfg.name, fallbackToken, log });
   relay.on("error", (e) => log(`relay: cannot listen on 127.0.0.1:${cfg.relay_port}: ${e.message}`));
   relay.listen(cfg.relay_port, "127.0.0.1", () => log(`relay: listening on 127.0.0.1:${cfg.relay_port}`));
+  // The pool's current access tokens, for when the server cannot serve a
+  // request: pulled on every join (above) and every "relay_pool_sync_s".
+  // 🔴 EXPLICIT OPT-IN, "relay_pool_sync": true, and the server's own
+  // CV_POOL_TOKEN_HOSTS allowlist decides as well (this file is writable by
+  // anything running as this user, so the server's check is the guard; this
+  // flag keeps an un-chosen host from even asking). Without it the relay still
+  // relays, and falls back to the fallback token or the session's own login.
+  if (cfg.relay_pool_sync === true) {
+    const everyS = Number.isFinite(cfg.relay_pool_sync_s) && cfg.relay_pool_sync_s >= 30 ? cfg.relay_pool_sync_s : 300;
+    poolSync = createPoolSync({ pull: () => ask("pool_tokens", {}), relay, everyMs: everyS * 1000, log });
+    poolSync.start();
+  } else {
+    log("relay: pool sync off (relay_pool_sync is not true): no pool tokens are pulled to this machine");
+  }
+}
+
+// Worktree upkeep (lib/worktrees.mjs): on unless "worktrees": {"enabled": false}.
+// cv-worktree lives beside cv-spawn; without it there is nothing to run.
+const wtCfg = { enabled: true, every_min: 60, idle_min: 30, ...(cfg.worktrees || {}) };
+const wtTool = path.join(path.dirname(cfg.cv_spawn), "cv-worktree.mjs");
+if (wtCfg.enabled && fs.existsSync(wtTool)) {
+  let upkeep = false;
+  const pass = async () => {
+    if (upkeep) return;
+    upkeep = true;
+    try {
+      const repos = wtCfg.repos || discoverRepos(cfg.roots);
+      await maintainWorktrees({ tool: wtTool, repos, idleMin: wtCfg.idle_min, reportFile: path.join(os.homedir(), ".claudiverse", "worktrees.json"), log });
+    } catch (e) {
+      log("worktree upkeep failed:", e.message);
+    } finally {
+      upkeep = false;
+    }
+  };
+  // First pass a few minutes in: never on top of a restart's own work.
+  setTimeout(pass, 5 * 60_000);
+  setInterval(pass, wtCfg.every_min * 60_000);
+} else if (wtCfg.enabled) {
+  log(`worktree upkeep off: ${wtTool} not found`);
 }
 
 log(`claudiverse host agent ${VERSION}: ${cfg.name} -> ${cfg.server}`);
+await rebootAtStart();
 connect();
 // One sweep at a time: a slow tmux never stacks them.
 let sweeping = false;

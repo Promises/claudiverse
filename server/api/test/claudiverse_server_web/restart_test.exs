@@ -71,6 +71,28 @@ defmodule ClaudiverseServerWeb.RestartTest do
     refute_push "request", %{"op" => "restart_seat"}
   end
 
+  test "force (one seat, the app's Restart anyway): a busy seat is restarted, and its machine is told to skip its own check", ctx do
+    busy = seat!(ctx, %{busy: true})
+    t = restart(ctx, busy, %{"force" => true})
+    # The plan is asked with force too: the machine's plan checks idleness as its restart does.
+    assert %{"force" => true} = answer_plan(ctx.chan)
+    assert %{"restart_id" => _, "seat" => %{"action" => "restart", "force" => true}} = json_response(Task.await(t), 202)
+    assert_push "request", %{"op" => "restart_seat", "args" => %{"force" => true}}, 2_000
+
+    # Only for one seat: a bulk restart ignores force and still leaves it out.
+    t = bulk(ctx, %{"dry_run" => true, "force" => true})
+    assert %{"seats" => [%{"action" => "skip", "reason_code" => "busy"}]} = json_response(Task.await(t), 200)
+  end
+
+  test "an ordinary restart does not tell the machine to force", ctx do
+    s = seat!(ctx)
+    t = restart(ctx, s, %{})
+    refute Map.has_key?(answer_plan(ctx.chan), "force")
+    assert json_response(Task.await(t), 202)
+    assert_push "request", %{"op" => "restart_seat", "args" => args}, 2_000
+    refute Map.has_key?(args, "force")
+  end
+
   test "dry_run shows the plan, by names, and stops nothing", ctx do
     s = seat!(ctx)
     t = restart(ctx, s, %{"dry_run" => true})

@@ -36,6 +36,8 @@ import { VALIDATION_PREFIX, NO_AUTO_VALIDATE, isValidationTask, validationExempt
 import { CONTINUE_PREFIX, completionOutcome, staleContinuation, commitCheck, branchCheck, preserveRef, refsAt, transcriptFiles } from "./cv-reap.mjs";
 import { escalateOnTask } from "./cv-escalate.mjs";
 import { watchStartup } from "./cv-startup.mjs";
+import { declineReason } from "./cv-decline.mjs";
+import { quotaGate, quotaHitIn } from "./cv-quota.mjs";
 
 const execFileP = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -104,6 +106,7 @@ const STUCK_HARD_MIN = Number(arg("stuck-hard-after", "180"));
 // (cv-startup.mjs). 0 turns it off.
 const STARTUP_WATCH_MS = Number(arg("startup-watch", "300")) * 1000;
 const PANE_LOOK_MS = 10_000;
+const DIALOG_LOOK_MS = 60_000;
 // CPU seconds across the tree that count as "this worker did something".
 const CPU_EPS_S = Number(arg("cpu-epsilon", "0.5"));
 const ONCE = has("once");
@@ -268,6 +271,7 @@ if (!SLOT || !WORKDIR) {
   console.error("                     [--validate-body FILE]     lane-specific validation brief; #{TASK_ID}/#{WORKER}/");
   console.error("                                                #{TITLE} substituted. Without it the generic brief is used");
   console.error("                     [--bin PATH]               claude binary for workers (default: cv-spawn's)");
+  console.error("                     [--zai-quota [--zai-min N]] workers run on the Z.ai plan: gate claims on its quota, release a worker's task on a spent plan");
   process.exit(2);
 }
 
@@ -554,6 +558,17 @@ const haltBindsMe = (title) => cv.haltBindsFleet(title, FLEET);
 const HANDOFF_GRACE_S = Number(arg("handoff-grace", "60"));
 const DECLINE_POLL_MS = Math.max(POLL_MS, Number(arg("decline-poll", "30000")));
 
+// --zai-quota: this slot's workers run on the Z.ai Coding Plan (lorem-fleet's GLM
+// slots, operator 2026-11-06). Before each claim the plan must have at least
+// --zai-min credits left in its 5-hour and weekly windows (GET /api/zai/keys);
+// and a worker whose transcript ends on a spent plan (a 429 it cannot get past
+// and cannot write a handoff around) has its task released to READY, is
+// reaped, and the slot claims nothing until the plan resets (cv-quota.mjs).
+const ZAI_QUOTA = has("zai-quota");
+const ZAI_MIN = Number(arg("zai-min", "1500"));
+let quotaPausedUntil = 0;
+let quotaAnnounced = "";
+
 // A halt check that fails keeps failing closed, and is tried again with a
 // backoff (POLL_MS doubling, at most every 5 min), each failure logged, until
 // the server answers; then "server reachable again" and claims resume. A run
@@ -683,7 +698,32 @@ async function drainIfAsked() {
   process.exit(0);
 }
 
+// --zai-quota: whether the plan has room for another task; logs a change of answer once.
+async function quotaAllows() {
+  if (!ZAI_QUOTA) return true;
+  const now = Date.now();
+  let verdict;
+  if (now < quotaPausedUntil) {
+    verdict = { ok: false, why: "a worker hit the spent plan", until: quotaPausedUntil };
+  } else {
+    let answer = null;
+    try {
+      answer = await cv.zaiKeys();
+    } catch (e) {
+      verdict = { ok: false, why: `cannot read the Z.ai quota (${String(e.message || e)})`, until: now + 600_000 };
+    }
+    verdict ??= quotaGate(answer, { min: ZAI_MIN, now });
+  }
+  const said = verdict.ok ? "ok" : verdict.why;
+  if (said !== quotaAnnounced) {
+    quotaAnnounced = said;
+    log(verdict.ok ? "Z.ai quota: room again — claiming." : `⏸ Z.ai quota: ${verdict.why} — not claiming until ${new Date(verdict.until).toISOString()}.`);
+  }
+  return verdict.ok;
+}
+
 async function claim() {
+  if (!(await quotaAllows())) return null;
   if (TASK_SOURCE === "tasks") return claimFromTasks();
   if (await halted()) return null;
   let posts;
@@ -783,6 +823,19 @@ function brief(task, worker) {
   ].join("\n");
 }
 
+// The model task `task` runs on: the server's pick from this slot's model mix
+// (SeatSettings), else `slotModel`. Logged whenever it is not the slot's own.
+async function chooseModel(slotModel, task) {
+  try {
+    const { model, via } = await cv.pickModel(SLOT, slotModel);
+    if (via !== "default") log(`#${task.id} runs on ${model || "(binary default)"} (model ${via === "next" ? "one-shot" : "mix"}; slot default ${slotModel || "binary default"})`);
+    return model ?? null;
+  } catch (e) {
+    log(`model mix unreadable (${String(e.message || e)}) — #${task.id} runs on the slot's own ${slotModel || "binary default"}`);
+    return slotModel;
+  }
+}
+
 // --- run one task ----------------------------------------------------------
 async function runTask(task) {
   current = { taskId: task.id, worker: task.worker };
@@ -790,6 +843,13 @@ async function runTask(task) {
 
   if (await tmuxAlive(task.worker)) {
     log(`⛔ tmux session '${task.worker}' already exists; refusing to clobber. Releasing claim.`);
+    // Counted as a spawn failure, so the loop backs off and stops after
+    // SPAWN_STRIKES. cv-spawn leaves a pane whose launch never started alive for
+    // inspection, under the same name the next claim of this task picks; without
+    // the count that claimed and released one task 620 times in two minutes
+    // (norgips-s2, #38390, 2026-11-09).
+    spawnFailures.set(task.id, (spawnFailures.get(task.id) ?? 0) + 1);
+    lastSpawnError.set(task.id, `tmux session '${task.worker}' already exists (a failed launch left for inspection?)`);
     await release(task.id);
     return;
   }
@@ -802,7 +862,13 @@ async function runTask(task) {
   // A VALIDATE task gets VALIDATE_MODEL; everything else gets MODEL. Both default to
   // unset, in which case no --model is passed at all and the binary picks.
   const isVal = isValidationTask(task);
-  const model = isVal ? VALIDATE_MODEL : MODEL;
+  // The slot's MODEL mix (SeatSettings, operator 2026-12-03: "randomly use another
+  // model like opus/sonnet, then we can dynamically adjust how many goes to
+  // glm/deepseek/claude"): the server draws this task's model from the slot's
+  // weights, or a one-shot. Asked per claim, so a changed mix applies at the next
+  // task with nothing restarted. A failed ask is never a failed task: the slot's
+  // own model runs it, and the log says so.
+  const model = await chooseModel(isVal ? VALIDATE_MODEL : MODEL, task);
   const effort = isVal ? VALIDATE_EFFORT : EFFORT;
   // 🔴 THE BRIEF GOES TO cv-spawn AS A FILE, NEVER AS AN ARGUMENT. Linux caps
   // ONE argv string at 128 KiB (MAX_ARG_STRLEN), macOS does not: a 128+ KB
@@ -999,6 +1065,32 @@ async function runTask(task) {
     //
     // The signal is the handoff, because the handoff is what makes a reap
     // safe: a decline written there has already saved the worker's reasoning.
+    // --zai-quota: the worker's last turn ended on a spent plan. It cannot
+    // make a model call, so it cannot hand off; release, reap and pause.
+    if (ZAI_QUOTA && Date.now() - lastDeclineCheck >= DECLINE_POLL_MS) {
+      const hit = quotaHitIn(transcriptTail(task));
+      if (hit) {
+        const r = TASK_SOURCE === "tasks"
+          ? await cv.taskRelease(task.id, { worker: SLOT, reason: `Z.ai plan spent (${hit.text.slice(0, 160)}); back to READY until ${new Date(hit.resetAt).toISOString()}` }).catch(() => ({ _failed: true }))
+          : await release(task.id).then(() => ({}));
+        if (r?._failed) {
+          if (!declineReleaseFailed) {
+            declineReleaseFailed = true;
+            log(`⛔ ${task.worker} hit the spent Z.ai plan on #${task.id} but the release FAILED — worker kept, retrying.`);
+          }
+        } else {
+          quotaPausedUntil = hit.resetAt;
+          await checkCommits(task);
+          await tmux("kill-session", "-t", task.worker);
+          if (logBuffer) await sleep(300);
+          flushLog();
+          log(`⏸ #${task.id}: ${task.worker} hit the spent Z.ai plan — task released to READY, worker reaped, no claims until ${new Date(hit.resetAt).toISOString()}.`);
+          current = null;
+          return;
+        }
+      }
+    }
+
     if (Date.now() - lastDeclineCheck >= DECLINE_POLL_MS) {
       lastDeclineCheck = Date.now();
       const why = await readDecline(task.worker);
@@ -1047,7 +1139,10 @@ async function runTask(task) {
     // login): nothing will answer it, so it is escalated in under a minute
     // rather than after the CPU rule's 30. MEASURED 2026-10-13: two workers
     // sat 35 min at the trust dialog.
-    if (Date.now() - started < STARTUP_WATCH_MS && Date.now() - lastPaneLook >= PANE_LOOK_MS) {
+    // After the first STARTUP_WATCH_MS it keeps looking, once a minute: 2.1.316
+    // stops a worker mid-turn at dialogs too (cv-startup.mjs).
+    const lookEvery = Date.now() - started < STARTUP_WATCH_MS ? PANE_LOOK_MS : DIALOG_LOOK_MS;
+    if (Date.now() - lastPaneLook >= lookEvery) {
       lastPaneLook = Date.now();
       const cap = await tmux("capture-pane", "-p", "-t", task.worker);
       if (cap.ok) {
@@ -1055,11 +1150,11 @@ async function runTask(task) {
         startupSeen = w.seen;
         if (w.escalate) {
           const { kind, afterS, excerpt } = w.escalate;
-          log(`⚠️ ${task.worker} is waiting at Claude Code's ${kind} dialog, ${afterS} s after the spawn — escalating.`);
+          log(`⚠️ ${task.worker} is waiting at Claude Code's ${kind} dialog, ${afterS} s after the spawn — escalating (nothing here answers it).`);
           await escalate(
             task,
             `the worker is waiting at Claude Code's ${kind} dialog, ${afterS} s after the spawn, and nothing will answer it. NOT killed: ` +
-              `answer it (tmux attach -t ${task.worker}), or trust the folder (cv-trust.mjs) and restart the task. The pane shows:\n\n${excerpt}`
+              `answer it (tmux attach -t ${task.worker})${kind === "trust" ? ", or trust the folder (cv-trust.mjs) and restart the task" : ""}. The pane shows:\n\n${excerpt}`
           );
         }
       }
@@ -1211,11 +1306,8 @@ async function escalateTask(task, body) {
   await escalateOnTask({ cv, slot: SLOT, fleet: FLEET, channel: CHANNEL, via: ESCALATE_VIA, log }, task, body);
 }
 
-// The first non-blank line of the worker's handoff, if it is a decline.
-// Uppercase DECLINED plus a separator, optionally in markdown emphasis or a
-// heading, so a handoff that merely begins "Declined to re-run X" is not one.
+// The worker's handoff's decline reason, if it declines (cv-decline.mjs).
 // An unreadable handoff is NOT a decline: it is no information.
-const DECLINE_RE = /^[#>*_\s]*DECLINED[*_]*\s*[:—–-][*_]*\s*(.*)$/;
 async function readDecline(worker) {
   let hv;
   try {
@@ -1223,12 +1315,22 @@ async function readDecline(worker) {
   } catch {
     return null;
   }
-  const first = String(hv?.body ?? "").split("\n").find((l) => l.trim()) ?? "";
-  const m = first.match(DECLINE_RE);
-  return m ? m[1].replace(/[*_]+$/, "").trim() || "(no reason given)" : null;
+  return declineReason(hv?.body);
 }
 
 // true only when the task is verifiably handed back.
+// The last ~64 KB of a worker's main transcript, as lines (--zai-quota).
+function transcriptTail(task) {
+  const main = task.sessionId ? transcriptFiles(CLAUDE_HOME, task.sessionId)[0] : null;
+  if (!main) return [];
+  try {
+    const text = readFileSync(main, "utf8");
+    return text.slice(-65536).split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 async function releaseDeclined(task, why) {
   const reason = `declined by ${task.worker}: ${why}`.slice(0, 500);
   try {

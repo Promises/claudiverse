@@ -73,7 +73,7 @@ The variables on the typed line, in order, are set only when the condition holds
 | `CLAUDIVERSE_PROFILE_REVISION` | `--revision` | the revision number |
 | `CLAUDIVERSE_HOST` | `--host` | the machine name |
 | `CLAUDIVERSE_DEBUG` | `--debug` | `1` |
-| `ANTHROPIC_BASE_URL` | pooled (`--pooled`, `--pool-only`, `CV_SPAWN_POOLED`) | see [Pooled seats](#pooled-seats); `ANTHROPIC_CUSTOM_HEADERS` is in the env file |
+| `ANTHROPIC_BASE_URL` | pooled (`--pooled`, `--pool-only`, `CV_SPAWN_POOLED`) | see [Pooled seats](#pooled-seats) (the server's proxy, or the local relay); `ANTHROPIC_CUSTOM_HEADERS` is in the env file |
 | `CLAUDE_CONFIG_DIR` and `DISABLE_AUTOUPDATER` | `--config-dir` | the folder, and `1` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | `--oauth-token-file` | `"$(cat <file>)"`, expanded by the seat's shell |
 | `CLAUDE_CODE_OAUTH_TOKEN` | `--pool-only` | `cv-pool` |
@@ -88,10 +88,23 @@ After the binary path, these flags are appended in this order: one `--mcp-config
 
 `--pooled` sends the seat's model requests through the server's proxy, which uses a pool account and fails over when one is spent. The launch line sets:
 
-- `ANTHROPIC_BASE_URL=<url without trailing slash>/proxy/seat/<title>`
+- `ANTHROPIC_BASE_URL=<url without trailing slash>/proxy/seat/<title>`, or `http://127.0.0.1:<port>/seat/<title>` through the local relay (below)
 - `ANTHROPIC_CUSTOM_HEADERS` with three newline-separated headers: `X-Claudiverse-Token: <token>`, `X-Claudiverse-Pool: 1`, `X-Claudiverse-Observe: off`.
 
-`X-Claudiverse-Pool: 1` makes the proxy replace the seat's own login on model calls; the seat keeps its login for everything else (feature flags, so mods load). `X-Claudiverse-Observe: off` makes the proxy relay without recording the calls, because the seat mirrors itself. The proxy is documented elsewhere. A pooled seat's model calls stop while the server is down.
+`X-Claudiverse-Pool: 1` makes the proxy replace the seat's own login on model calls; the seat keeps its login for everything else (feature flags, so mods load). `X-Claudiverse-Observe: off` makes the proxy relay without recording the calls, because the seat mirrors itself. The proxy is documented elsewhere. Without the local relay, a pooled seat's model calls stop while the server is down.
+
+#### Through the local relay
+
+When this machine's host agent runs its local relay (`relay_port`), a pooled seat gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/seat/<title>` instead. The relay forwards to `<url>/proxy/seat/<title>` with the seat's headers unchanged, and while the server is unreachable it sends Claude model requests straight to Anthropic with the pool's synced access tokens (see the host agent's relay reference). `ANTHROPIC_CUSTOM_HEADERS` is the same either way.
+
+The port comes from `CV_SPAWN_RELAY_PORT` (the host agent sets it for the seats it starts), else from `relay_port` in the host agent's config (`$CLAUDIVERSE_HOST_AGENT_CONFIG`, else `~/.config/claudiverse/host-agent.json`; only that key is read). The relay is used only when all of these hold at launch:
+
+- `CV_SPAWN_NO_RELAY` is empty;
+- the port is a number;
+- the title matches `^[A-Za-z0-9._-]{1,64}$` and is not only dots (the relay's own rule; any other title goes to the server as before);
+- `curl -s --max-time 2 http://127.0.0.1:<port>/_relay` answers `pool` or `direct`.
+
+Otherwise the seat points at the server's proxy, as before. The choice is made once, at launch.
 
 `--pool-only` is for a machine with no Claude Code login. It sets `CLAUDE_CODE_OAUTH_TOKEN=cv-pool`, a placeholder that the proxy swaps for a pool account, and implies `--pooled`. Nothing in the seat works while the server is down. It cannot be combined with `--oauth-token-file` (two different logins).
 
@@ -169,6 +182,8 @@ For callers that cannot pass flags (a runner slot whose launcher exports them). 
 | `CV_SPAWN_POOL_ONLY=1` | same as `--pool-only`; any other non-empty value exits 2 |
 | `CV_SPAWN_CONFIG_DIR` | default for `--config-dir` |
 | `CV_SPAWN_OAUTH_TOKEN_FILE` | default for `--oauth-token-file` |
+| `CV_SPAWN_RELAY_PORT` | the local relay's port for a pooled seat (see [Through the local relay](#through-the-local-relay)); default: `relay_port` in the host agent's config |
+| `CV_SPAWN_NO_RELAY=1` | a pooled seat goes to the server's proxy even when the local relay answers |
 | `CLAUDIVERSE_BIN` | default for `--bin` |
 | `CLAUDIVERSE_URL` | default for `--url` |
 | `CLAUDIVERSE_TOKEN` | default for `--token` |

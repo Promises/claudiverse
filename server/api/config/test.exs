@@ -33,6 +33,8 @@ config :claudiverse_server, ClaudiverseServer.Setup, at_boot: false
 
 # Tests call ZombieSweep.sweep/2 directly; its timer would race the sandbox.
 config :claudiverse_server, ClaudiverseServer.Sessions.ZombieSweep, enabled: false
+# Tests call UnclaimedWatch.sweep/1 directly.
+config :claudiverse_server, ClaudiverseServer.Forum.UnclaimedWatch, enabled: false
 
 # A lost sidecar's grace before its session counts as ended (Room :DOWN);
 # short here so tests of a real disconnect stay fast.
@@ -46,5 +48,15 @@ config :claudiverse_server, ClaudiverseServer.AutoResume, enabled: false, track:
 
 # Tests read GitHub by hand (GitHub.Poller.poll_repo/3 …) from a local stand-in.
 config :claudiverse_server, ClaudiverseServer.GitHub.Poller, enabled: false
+# And Trello (Trello.Poller.poll_board/3 …), the same way.
+config :claudiverse_server, ClaudiverseServer.Trello.Poller, enabled: false
 # Tests run AutoRestart.Job.tick/0 by hand.
 config :claudiverse_server, ClaudiverseServer.AutoRestart.Job, enabled: false
+# Tests check Z.ai keys with Zai.check/1 by hand, against a local stand-in.
+config :claudiverse_server, ClaudiverseServer.Zai.QuotaPoller, enabled: false
+
+# Numes (Proxy.Numes): never the real API from a test, even one that forgets
+# to point it at its local stand-in.
+config :claudiverse_server, numes_api_url: "http://127.0.0.1:1"
+# omniroute-free (Proxy.Omniroute) likewise: a test points it at its stub.
+config :claudiverse_server, omniroute_free_url: "http://127.0.0.1:1"

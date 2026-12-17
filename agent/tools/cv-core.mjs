@@ -75,6 +75,15 @@ async function api(path) {
   return res.json();
 }
 
+// The Z.ai plan keys' windows (used/limit/resets_at), for a runner's quota gate (cv-quota.mjs).
+export const zaiKeys = () => api("/api/zai/keys");
+
+// The model a runner slot's next task runs on (SeatSettings model_mix / model_next,
+// 2026-12-03): { model, via }, via "next" | "mix" | "default". `slotModel` is the
+// slot's own --model (null: the binary's default).
+export const pickModel = (slot, slotModel) =>
+  postApi(`/api/seat_settings/${encodeURIComponent(slot)}/pick_model`, { default: slotModel ?? null });
+
 async function postApi(path, body) {
   const res = await fetchRetrying(BASE_URL + path, {
     method: "POST",
@@ -180,13 +189,13 @@ function cap(s, n) {
   return s.length > n ? s.slice(0, n) + "…" : s;
 }
 
-function textOf(content, perBlock) {
-  if (typeof content === "string") return content;
+function textOf(content, perBlock, toolCap = 100) {
+  if (typeof content === "string") return content.slice(0, perBlock);
   if (!Array.isArray(content)) return "";
   return content
     .map((b) => {
       if (b.type === "text") return b.text;
-      if (b.type === "tool_use") return `[tool ${b.name} ${cap(JSON.stringify(b.input), 100)}]`;
+      if (b.type === "tool_use") return `[tool ${b.name} ${cap(JSON.stringify(b.input), toolCap)}]`;
       if (b.type === "tool_result") return "[tool_result]";
       if (b.type === "thinking") return "[thinking]";
       return "";
@@ -216,15 +225,15 @@ const prefixEvery = (speaker, s) =>
     .map((l) => `${speaker}> ${l}`)
     .join("\n");
 
-function renderMeaningful(messages, { limit, perMsg }) {
+function renderMeaningful(messages, { limit, perMsg, toolCap }) {
   const lines = [];
   for (const m of messages) {
     if (m.type === "turn_complete") lines.push("── turn complete ──");
     else if (m.type === "assistant") {
-      const s = textOf(m.message?.content, perMsg);
+      const s = textOf(m.message?.content, perMsg, toolCap);
       if (s.trim()) lines.push(prefixEvery("assistant", s));
     } else if (m.type === "user") {
-      const s = textOf(m.message?.content, perMsg);
+      const s = textOf(m.message?.content, perMsg, toolCap);
       if (s.trim()) lines.push(prefixEvery("user", s));
     }
   }
@@ -234,10 +243,12 @@ function renderMeaningful(messages, { limit, perMsg }) {
   return lines.slice(-limit);
 }
 
-// last `limit` meaningful lines, each capped at `perMsg` chars
-export async function tail(sessionId, limit = 10, perMsg = 400) {
+// last `limit` meaningful lines, each capped at `perMsg` chars. `full`: no cap
+// on what was SAID (text), for reading a whole answer; a tool call's arguments
+// stay shortened (a Write's input is a whole file).
+export async function tail(sessionId, limit = 10, perMsg = 400, { full = false } = {}) {
   const messages = await fetchReplay(sessionId);
-  const lines = renderMeaningful(messages, { limit, perMsg });
+  const lines = renderMeaningful(messages, { limit, perMsg: full ? Infinity : perMsg, toolCap: full ? 400 : 100 });
   return lines.length ? lines.join("\n") : "(nothing in buffer)";
 }
 
@@ -254,7 +265,10 @@ export async function questions(sessionId) {
 }
 
 // Reject-busy: returns { status: "delivered" | "busy" | "error", hint? }.
-export const send = (id, text) => postApi("/api/notify/send", { session_id: id, content: text });
+// `self` names the sender: a pi seat gets the prompt as "[self -> target] text".
+// `force`: a seat the operator gave force_send queues into a busy seat.
+export const send = (id, text, self, { force = false } = {}) =>
+  postApi("/api/notify/send", { session_id: id, content: text, ...(self ? { self } : {}), ...(force ? { force: true } : {}) });
 export const answer = (id, text) => sendEvent(id, "answer", { response: text });
 export const decline = (id) => sendEvent(id, "decline", {});
 
@@ -268,6 +282,32 @@ export const pending = (self) => api("/api/notify/pending?self=" + encodeURIComp
 // reads each; every repository the operator's tokens reach.
 export const githubSubscriptions = () => api("/api/github/subscriptions");
 export const githubRepos = () => api("/api/github/repos");
+// Trello: what this user's seats watch (trello: titles, @trello) and the token
+// that reads each board; every open board the operator's tokens reach; one
+// board's open lists (a refusal is returned, not thrown, so a tool can say why).
+// With a seat's title, each board also says what that seat may write there.
+export const trelloSubscriptions = () => api("/api/trello/subscriptions");
+export const trelloBoards = (self) => api("/api/trello/boards" + (self ? "?self=" + encodeURIComponent(self) : ""));
+export const trelloLists = (board) => apiWithError(`/api/trello/boards/${encodeURIComponent(board)}/lists`);
+// A seat's Trello writes (server: TrelloWriteController). `self` names the
+// seat, and CLAUDE_CODE_SESSION_ID goes with it: the server refuses a title
+// that is another seat's than the Claude session asking. A write is a POST
+// that is never retried once the connection was made (postWithError): a
+// second card is worse than a failed call. A refusal is returned, not thrown.
+const claudeSession = () => (process.env.CLAUDE_CODE_SESSION_ID ? { claude_session_id: process.env.CLAUDE_CODE_SESSION_ID } : {});
+export const trelloRequestWrite = (self, board, reason) =>
+  postWithError("/api/trello/write_requests", { self, board, ...(reason ? { reason } : {}), ...claudeSession() });
+export const trelloCreateCard = (self, fields) => postWithError("/api/trello/cards", { ...fields, self, ...claudeSession() });
+export const trelloMoveCard = (self, card, fields) =>
+  postWithError(`/api/trello/cards/${encodeURIComponent(card)}/move`, { ...fields, self, ...claudeSession() });
+export const trelloUpdateCard = (self, card, fields) =>
+  postWithError(`/api/trello/cards/${encodeURIComponent(card)}/update`, { ...fields, self, ...claudeSession() });
+export const trelloGetCard = (self, card, comments) => {
+  const q = new URLSearchParams({ self, ...claudeSession(), ...(comments ? { comments: "true" } : {}) });
+  return getWithError(`/api/trello/cards/${encodeURIComponent(card)}?${q}`);
+};
+export const trelloComment = (self, card, text) =>
+  postWithError(`/api/trello/cards/${encodeURIComponent(card)}/comments`, { text, self, ...claudeSession() });
 export const report = (self, text) => postApi("/api/notify/report", { self, text });
 // One seat, by title, whether it watches anything or not: a runner's
 // escalation to the seat that wrote the task. 404 for a title not the user's.
@@ -496,6 +536,14 @@ async function postWithError(path, payload) {
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   }, false);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) return { ...body, _status: res.status, _failed: true };
+  return body;
+}
+
+// A GET whose refusal is returned with its reason, not thrown.
+async function getWithError(path) {
+  const res = await fetchRetrying(BASE_URL + path, { headers: authHeaders() }, true);
   const body = await res.json().catch(() => ({}));
   if (!res.ok) return { ...body, _status: res.status, _failed: true };
   return body;

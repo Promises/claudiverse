@@ -51,7 +51,10 @@ deploy/bluegreen.sh sync            # once validated: the standby gets the live 
 **`deploy`** works on the idle copy only:
 
 1. It saves the idle copy's current image as `:<color>-prev`.
-2. It builds HEAD and snapshots the DB with `VACUUM INTO /data/snap-<ts>.db`.
+2. It builds HEAD and snapshots the DB with `VACUUM INTO` into
+   `/MainZFS/claudiverse-db-backups/snap-<ts>.db` (the ZFS store, an NFS
+   mount; `BACKUP_DIR`), keeping the newest 4 (`BACKUP_KEEP`). It refuses to
+   deploy when that folder is missing or on the docker disk.
 3. It starts the idle copy, waits up to 120 s for it to answer healthy as a
    standby, and then moves the lease to it.
 

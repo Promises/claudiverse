@@ -1,0 +1,1 @@
+{"id": "6a00000000000000000000c1", "permissions": [{"idModel": "*", "modelType": "Board", "read": true, "write": false}, {"idModel": "*", "modelType": "Organization", "read": true, "write": false}], "dateExpires": null}

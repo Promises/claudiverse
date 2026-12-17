@@ -24,6 +24,10 @@ defmodule ClaudiverseServer.Restarts do
   - its room idle, no agent working, no background task running, no
     permission prompt or AskUserQuestion open, nothing for 60 s (or
     `min_idle_s`, if longer).
+  - unless `force` (one seat, from the app: "Restart anyway", operator
+    2026-11-05), which skips that last check and its machine's: a busy seat's
+    turn, its background tasks, an open dialog or unsent prompt text are
+    lost, and the seat comes back on its conversation all the same.
 
   AutoRestart.Job plans with `:auto` as well: a seat whose target version
   its machine does not report is then left alone (it cannot be known to be
@@ -100,6 +104,7 @@ defmodule ClaudiverseServer.Restarts do
       caller: int(opts["caller"]),
       include_self: opts["include_self"] == true,
       confirm_protected: opts["confirm_protected"] == true,
+      force: single == true and opts["force"] == true,
       now: NaiveDateTime.utc_now()
     }
   end
@@ -109,7 +114,8 @@ defmodule ClaudiverseServer.Restarts do
       session_id: s.id, title: s.title, host: s.host, fleet: s.fleet, origin: s.origin,
       protected: s.profile_id != nil and MapSet.member?(ctx.protected, s.profile_id),
       client_version: version(s.client_version), target_version: target_version(s, ctx),
-      mod_version: mod_version(s.client_version), target_mod_version: target_mod_version(s, ctx), launch: nil
+      mod_version: mod_version(s.client_version), target_mod_version: target_mod_version(s, ctx), launch: nil,
+      force: ctx.force
     }
 
     case server_check(s, base, ctx) do
@@ -146,6 +152,7 @@ defmodule ClaudiverseServer.Restarts do
         {"no_target", "#{s.host} does not say which version a restarted seat gets"}
       ctx.only_outdated and not outdated?(base) ->
         {"up_to_date", "#{s.title} already runs #{base.client_version}#{if base.mod_version, do: " with mod #{base.mod_version}"}"}
+      ctx.force -> :ok
       true -> idle_check(s, room, ctx.now, ctx.min_idle_s)
     end
   end
@@ -197,8 +204,13 @@ defmodule ClaudiverseServer.Restarts do
   end
 
   # What the machine says it would do (restart_plan), or why it would not.
+  # A forced restart's plan is asked with force too: the machine's plan makes
+  # the same idle check its restart_seat does, and refused a busy seat before
+  # the forced restart_seat was ever sent.
   defp machine_check(user_id, s, base, ctx) do
-    case Hosts.request(user_id, s.host, "restart_plan", Map.put(agent_args(user_id, s), "taking", ctx.taking), @plan_timeout_ms) do
+    args = agent_args(user_id, s) |> Map.put("taking", ctx.taking) |> with_force(ctx)
+
+    case Hosts.request(user_id, s.host, "restart_plan", args, @plan_timeout_ms) do
       {:ok, p} ->
         Map.merge(base, %{
           action: p["action"], reason: nil, reason_code: nil, takes_place: p["takes_place"] != false,
@@ -225,6 +237,10 @@ defmodule ClaudiverseServer.Restarts do
   # reading its footer), or none: the row's column is only the mode it was
   # registered with, "default" when nothing said, and the agent then takes the
   # one its process was started with.
+  # A forced restart tells the machine to skip its own idle check too.
+  defp with_force(args, %{force: true}), do: Map.put(args, "force", true)
+  defp with_force(args, _entry), do: args
+
   defp agent_args(user_id, s) do
     profile =
       with id when is_integer(id) <- s.profile_id, %Profile{} = p <- Profiles.get(user_id, id) do
@@ -304,7 +320,7 @@ defmodule ClaudiverseServer.Restarts do
     since = NaiveDateTime.utc_now() |> NaiveDateTime.add(-1)
 
     {outcome, extra} =
-      case Hosts.request(user_id, entry.host, "restart_seat", agent_args(user_id, s), @restart_timeout_ms) do
+      case Hosts.request(user_id, entry.host, "restart_seat", with_force(agent_args(user_id, s), entry), @restart_timeout_ms) do
         {:ok, result} ->
           row = await_row(user_id, s, entry.host, since, register_ms())
           if row && row.id != s.id, do: Room.ended_by_machine(s.id)

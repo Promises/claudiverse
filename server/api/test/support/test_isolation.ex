@@ -35,6 +35,7 @@ defmodule ClaudiverseServer.TestIsolation do
     ClaudiverseServer.Setup,
     ClaudiverseServer.Runners,
     Proxy.Credentials,
+    Proxy.ZaiKeys,
     AnthropicAuths.RefreshLock,
     Schedules.Scheduler,
     AutoResume.Server,
@@ -46,8 +47,20 @@ defmodule ClaudiverseServer.TestIsolation do
   # Started on demand, one per seat or Claude session.
   @dynamic [Proxy.Supervisor, Sessions.Supervisor]
 
+  # Processes that write rows a request reported (cast, so the request never
+  # waits): drained so no write lands after the test that caused it.
+  @recorders [Proxy.GlmRoutes, ClaudiverseServer.UsageStats]
+
   @doc "Stops background tasks, Rooms and proxy observers, each after what it was doing."
   def stop_leftovers do
+    for name <- @recorders, pid = Process.whereis(name) do
+      try do
+        :sys.get_state(pid, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
     for {_, pid, _, _} <- DynamicSupervisor.which_children(ClaudiverseServer.Tasks), is_pid(pid),
         do: Task.Supervisor.terminate_child(ClaudiverseServer.Tasks, pid)
 

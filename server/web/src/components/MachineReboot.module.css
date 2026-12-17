@@ -1,0 +1,119 @@
+/* Below its machine's row, across the whole width. */
+.reboot {
+  flex-basis: 100%;
+  display: grid;
+  gap: 6px;
+  padding-left: 14px;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.btn,
+.reopenBtn {
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-heading);
+}
+
+.btn:hover {
+  background: var(--surface-hover);
+}
+
+.reopenBtn {
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warn-fg);
+  font-weight: 600;
+}
+
+.btn:disabled,
+.reopenBtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.btn:focus-visible,
+.reopenBtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.note,
+.error {
+  margin: 0;
+  font-size: 12px;
+}
+
+.note {
+  color: var(--text-muted);
+}
+
+.error {
+  color: var(--err-fg);
+}
+
+.confirm {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: 6px;
+  background: var(--warning-bg);
+}
+
+.items,
+.outcomes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-heading);
+}
+
+.busyTag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
+.outcomeName {
+  font-weight: 600;
+}
+
+.outcome_started {
+  color: var(--ok-fg);
+}
+
+.outcome_skipped {
+  color: var(--text-muted);
+}
+
+.outcome_failed {
+  color: var(--err-fg);
+}
+
+.reason {
+  color: var(--text-muted);
+}
+
+.last {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.last summary {
+  cursor: pointer;
+}

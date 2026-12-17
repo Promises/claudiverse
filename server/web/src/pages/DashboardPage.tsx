@@ -29,7 +29,7 @@ interface Spawn extends StartedSpawn {
   error?: string;
 }
 
-const EVENTS = ["host", "host_spawn"] as const;
+const EVENTS = ["host", "host_spawn", "host_reboot", "host_reopen"] as const;
 
 export default function DashboardPage() {
   const { user, token, logout } = useAuth();
@@ -42,6 +42,8 @@ export default function DashboardPage() {
   // The form, and the machine it was opened from ("" when from the toolbar).
   const [starting, setStarting] = useState<string | null>(null);
   const [spawns, setSpawns] = useState<Spawn[]>([]);
+  // Reopens of a machine's seats that are done, by reopen_id (MachineReboot shows them).
+  const [reopens, setReopens] = useState<Record<string, OperatorEvent>>({});
 
   const refreshHosts = useCallback(async () => {
     try {
@@ -72,9 +74,15 @@ export default function DashboardPage() {
     refreshHosts();
   }, [refreshHosts]);
 
-  // A machine came or went: read them again. A seat this page started: how it went.
+  // A machine came or went, or what it says of its reboot changed: read them
+  // again. A seat this page started, or a reopen it asked for: how it went.
   useOperatorEvents(token, EVENTS, (event: string, payload: OperatorEvent) => {
-    if (event === "host") refreshHosts();
+    if (event === "host" || event === "host_reboot") refreshHosts();
+    if (event === "host_reopen" && payload.state === "done") {
+      if (typeof payload.reopen_id === "string") setReopens((prev) => ({ ...prev, [payload.reopen_id as string]: payload }));
+      refresh();
+      refreshHosts();
+    }
     if (event === "host_spawn") {
       setSpawns((prev) =>
         prev.map((s) =>
@@ -111,11 +119,20 @@ export default function DashboardPage() {
           <Link to="/forum" className={styles.navLink}>
             Forum
           </Link>
+          <Link to="/handoffs" className={styles.navLink}>
+            Handoffs
+          </Link>
+          <Link to="/schedules" className={styles.navLink}>
+            Schedules
+          </Link>
           <Link to="/accounts" className={styles.navLink}>
             Accounts
           </Link>
           <Link to="/github" className={styles.navLink}>
             GitHub
+          </Link>
+          <Link to="/trello" className={styles.navLink}>
+            Trello
           </Link>
           <span className={styles.email}>{user?.email}</span>
           <button onClick={logout} className={styles.logoutBtn}>
@@ -170,7 +187,7 @@ export default function DashboardPage() {
             ))}
           </ul>
         )}
-        <Machines hosts={hosts} onStart={(name) => setStarting(name)} />
+        <Machines hosts={hosts} onStart={(name) => setStarting(name)} reopens={reopens} />
 
         {loading ? (
           <p className={styles.empty}>Loading...</p>

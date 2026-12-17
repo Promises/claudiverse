@@ -228,6 +228,23 @@ defmodule ClaudiverseServer.Adopt do
 
   defp suggested_runtime(_), do: "stock+mod"
 
+  # The mode the seat runs in: the one its room last heard, else "auto".
+  # NEVER the row's permission_mode column: it holds its schema default
+  # "default" (manual) until something reports a mode, and every adopted
+  # profile came out manual from it (operator-c2da 10-12,
+  # standalone-bob 10-17, NAS-Hard-Drive 11-05; the operator: "default
+  # should be auto").
+  defp suggested_mode(session) do
+    heard =
+      try do
+        Room.get_status(session.id, 1_000)[:permission_mode]
+      catch
+        :exit, _ -> nil
+      end
+
+    if is_binary(heard) and heard != "", do: heard, else: "auto"
+  end
+
   defp suggested(session, found, runtime) do
     %{
       "machine" => session.host,
@@ -238,7 +255,7 @@ defmodule ClaudiverseServer.Adopt do
       "runtime" => runtime,
       "model" => nil,
       "effort" => nil,
-      "permission_mode" => session.permission_mode || "auto",
+      "permission_mode" => suggested_mode(session),
       "mcp" => ["claudiverse"],
       # Pooled by default (the preferred account, with failover). Not for a
       # patched seat: that binary leases from the same pool itself, and it has

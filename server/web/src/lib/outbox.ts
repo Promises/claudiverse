@@ -25,7 +25,16 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   queued_at?: string;
-  state: "queued" | "interrupting";
+  /** steering: a pi seat has handed it to the running run, too late to delete. */
+  state: "queued" | "interrupting" | "steering";
+  /**
+   * A pi seat's entry (claudiverse-pi-seat 0.6.0) says which of pi's kinds it
+   * is: a follow-up runs after the current run, a steer enters the running run
+   * at its next step. Only such an entry can be deleted or made to steer.
+   */
+  kind?: "steer" | "followUp";
+  /** Who sent it: app, cv (another seat), ping, terminal (typed at the seat). */
+  source?: string;
 }
 
 export interface HeldMessage {
@@ -56,22 +65,37 @@ export function promptQueue(raw: unknown): QueuedPrompt[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((p) => {
     if (!p || typeof p !== "object") return [];
-    const { id, text, queued_at, state } = p as Record<string, unknown>;
+    const { id, text, queued_at, state, kind, source } = p as Record<string, unknown>;
     if (typeof id !== "string" || typeof text !== "string") return [];
     return [{
       id,
       text,
       queued_at: typeof queued_at === "string" ? queued_at : undefined,
-      state: state === "interrupting" ? "interrupting" : "queued",
+      state: state === "interrupting" || state === "steering" ? state : "queued",
+      ...(kind === "steer" || kind === "followUp" ? { kind } : {}),
+      ...(typeof source === "string" ? { source } : {}),
     }];
   });
 }
+
+/** Where an entry of the seat's queue stands, in a few words. */
+export function queueLabel(p: QueuedPrompt): string {
+  if (p.state === "interrupting") return "interrupting…";
+  if (p.state === "steering") return "entering the run";
+  if (p.kind === "steer") return "steers at the next step";
+  if (p.kind === "followUp") return "after this run";
+  return "in Claude's queue";
+}
+
+/** Whether the operator can still delete (or make steer) this entry. */
+export const editable = (p: QueuedPrompt) => p.kind !== undefined && p.state === "queued";
 
 /** What to tell the operator about a send that did not reach the seat, or null when it did. */
 export function sendNotice(r: SendResult): string | null {
   switch (r.status) {
     case "delivered":
     case "held":
+    case "queued":
       return null;
     case "busy":
       return `Not sent: the seat is busy${r.hint ? ` (${r.hint})` : ""}. Send it again when it is idle.`;

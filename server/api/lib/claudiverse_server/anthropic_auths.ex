@@ -89,8 +89,14 @@ defmodule ClaudiverseServer.AnthropicAuths do
   new order on their next request), and the usage poller re-evaluates the
   best account, which nudges patched seats over when it improved.
   """
-  def make_preferred(%AnthropicAuth{id: id}, by \\ nil) do
-    {first, rest} = list_auths() |> Enum.split_with(&(&1.id == id))
+  # An API key is never preferred: it is leased only after every subscription
+  # (pick/1), and renumbering leaves it where it is.
+  def make_preferred(auth, by \\ nil)
+
+  def make_preferred(%AnthropicAuth{kind: "api_key"}, _by), do: {:error, :api_key_is_never_preferred}
+
+  def make_preferred(%AnthropicAuth{id: id}, by) do
+    {first, rest} = list_auths() |> Enum.reject(&(&1.kind == "api_key")) |> Enum.split_with(&(&1.id == id))
 
     Repo.transaction(fn ->
       (first ++ rest)
@@ -106,6 +112,95 @@ defmodule ClaudiverseServer.AnthropicAuths do
   end
 
   def vault_configured?, do: Vault.configured?()
+
+  # --- API-key accounts ------------------------------------------------------
+
+  @doc """
+  Store a pay-per-token API key as a pool account (kind "api_key", 2026-11-27):
+  extra Claude capacity behind the subscriptions. Checked first with a free
+  `GET /v1/models`; stored encrypted, never shown. Default priority 1000, so
+  it is leased only when every subscription account is out (pick/1). Its cap
+  is the operator's Console spend limit: a refusal for it cools the account
+  until the date the API names, else the 1st of next month (ProxyPlug).
+
+  The same label again replaces the key and clears the cooldown: that is how
+  the account comes back after a top-up. A label held by a subscription
+  account is refused. {:ok, auth} or {:error, reason}.
+  """
+  #
+  # `opts`, each kept from the replaced key when left out:
+  # - `priority` (default 1000 for a new key);
+  # - `billing`: "free" (a monthly allowance, leased by priority among the
+  #   subscriptions) or "credit" (prepaid, leased after them all; the default);
+  # - `ahead_until` (a DateTime, or nil for none): lease the key by its
+  #   priority, ahead of subscriptions, until then (pick/1).
+  #
+  # `key` nil changes only those settings of an existing API key: no check, and
+  # its cooldown is left alone.
+  def add_api_key(label, key, opts \\ [])
+
+  def add_api_key(label, nil, opts) when is_binary(label) do
+    case get_auth_by_label(String.trim(label)) do
+      %AnthropicAuth{kind: "api_key"} = auth ->
+        attrs = for k <- [:priority, :billing, :ahead_until], Keyword.has_key?(opts, k), opts[k] != nil or k == :ahead_until, into: %{}, do: {k, opts[k]}
+        stored = auth |> AnthropicAuth.changeset(attrs) |> Repo.update()
+        with {:ok, _} <- stored, do: ClaudiverseServer.Proxy.Credentials.reset()
+        stored
+
+      %AnthropicAuth{} ->
+        {:error, "#{label} is a subscription account; choose another label"}
+
+      nil ->
+        {:error, "no API key is labelled #{label}; send the key to add one"}
+    end
+  end
+
+  def add_api_key(label, key, opts) when is_binary(label) and is_binary(key) do
+    {label, key} = {String.trim(label), String.trim(key)}
+
+    case get_auth_by_label(label) do
+      %AnthropicAuth{kind: kind} when kind != "api_key" ->
+        {:error, "#{label} is a subscription account; choose another label"}
+
+      existing ->
+        with :ok <- check_api_key(key) do
+          stored =
+            upsert_by_label(
+              %{
+                label: label,
+                kind: "api_key",
+                access_token: key,
+                refresh_token: nil,
+                expires_at: nil,
+                status: "available",
+                cooldown_until: nil,
+                cooldown_reason: nil,
+                priority: opts[:priority] || (existing && existing.priority) || 1000,
+                ahead_until: Keyword.get(opts, :ahead_until, existing && existing.ahead_until),
+                billing: opts[:billing] || (existing && existing.billing) || "credit",
+                scopes: "api_key"
+              },
+              label
+            )
+
+          with {:ok, _} <- stored, do: ClaudiverseServer.Proxy.Credentials.reset()
+          stored
+        end
+    end
+  end
+
+  def add_api_key(_, _, _), do: {:error, :bad_params}
+
+  defp check_api_key(key) do
+    base = Application.get_env(:claudiverse_server, :proxy_upstream, "https://api.anthropic.com")
+    req = Finch.build(:get, base <> "/v1/models", [{"x-api-key", key}, {"anthropic-version", "2023-06-01"}])
+
+    case Finch.request(req, ClaudiverseServer.Proxy.Finch, receive_timeout: 15_000) do
+      {:ok, %Finch.Response{status: 200}} -> :ok
+      {:ok, %Finch.Response{status: s}} -> {:error, "Anthropic answered #{s} to the key"}
+      {:error, e} -> {:error, "Anthropic could not be reached: #{Exception.message(e)}"}
+    end
+  end
 
   # --- Leasing --------------------------------------------------------------
 
@@ -232,11 +327,32 @@ defmodule ClaudiverseServer.AnthropicAuths do
   NOW — the stored `expires_at` said otherwise, so the clock cannot be trusted
   for this one and we refresh regardless of it.
   """
+  # An API key has nothing to refresh: a 401 means it was revoked or deleted
+  # in the Console, and only a new key brings the account back.
+  def report_unauthorized(%AnthropicAuth{kind: "api_key"} = auth) do
+    mark_needs_reauth(auth, "API key rejected with HTTP 401 (revoked in the Console?)")
+    lease()
+  end
+
+  # 🔴 RETURNS A LEASE, like every other path Credentials.relet/4 takes (lease/1,
+  # report_rate_limited/3, the API-key branch above). It used to return
+  # do_refresh/1's `{:ok, %AnthropicAuth{}}`, the stored ROW, whose access_token
+  # is the ENCRYPTED value; relet kept it as the lease, and ProxyPlug sent
+  # "Bearer <ciphertext>" for every request until the lease went stale.
+  # MEASURED 2026-12-11/12: three incidents, each starting the second a 401
+  # forced a refresh (work 23:14 and 07:09 CET, work-2 20:19), 4–5 min of
+  # Finch :invalid_header_value 502s across every seat on the account.
   def report_unauthorized(%AnthropicAuth{} = auth) do
-    RefreshLock.with_lock(auth.id, fn ->
-      auth = Repo.get(AnthropicAuth, auth.id)
-      do_refresh(auth)
-    end)
+    refreshed =
+      RefreshLock.with_lock(auth.id, fn ->
+        auth = Repo.get(AnthropicAuth, auth.id)
+        do_refresh(auth)
+      end)
+
+    case refreshed do
+      {:ok, %AnthropicAuth{}} -> lease()
+      other -> other
+    end
   end
 
   # --- Usage polling --------------------------------------------------------
@@ -248,6 +364,10 @@ defmodule ClaudiverseServer.AnthropicAuths do
   "unknown" and the chooser must fall back to reactive 429 handling — treating
   a failed poll as "fine" would be a check that cannot fail.
   """
+  # An API key has no subscription usage to read: the operator's Console spend
+  # limit caps it, and a refusal for it cools the account (ProxyPlug).
+  def refresh_usage(%AnthropicAuth{kind: "api_key"}), do: {:error, :api_key_has_no_usage}
+
   def refresh_usage(%AnthropicAuth{} = auth) do
     with {:ok, valid} <- valid_token(auth),
          {:ok, usage} <- OAuth.usage(AnthropicAuth.decrypt_access_token(valid)) do
@@ -561,21 +681,48 @@ defmodule ClaudiverseServer.AnthropicAuths do
   @doc false
   # Which account a lease would get, before any token handling: public so the
   # choice can be tested without a vault-encrypted token.
+  #
+  # Order: a subscription account outside its cooldown, then one cooled only by
+  # the usage poll's margin (last_resort/2), and only then a pay-per-token API
+  # key. A key costs money per token and a subscription's last 5% does not, so
+  # the key never jumps the margin whatever its priority says.
+  #
+  # The exception is a FREE key (billing "free": a monthly allowance that
+  # resets on the 1st, so unspent allowance is lost), or any key with
+  # `ahead_until` in the future: it competes with the subscriptions by
+  # priority. A CREDIT key (a prepaid balance, real money) never does.
+  # Operator 2026-11-27: "temporary before keys, but keys above work".
   def pick(exclude \\ []) do
     now = DateTime.utc_now()
 
+    leasable(exclude, now)
+    |> where([a], a.kind != "api_key" or a.billing == "free" or a.ahead_until > ^now)
+    |> Repo.one()
+    |> case do
+      nil -> last_resort(exclude, now) || paid(exclude, now)
+      auth -> auth
+    end
+  end
+
+  defp leasable(exclude, now) do
     from(a in AnthropicAuth,
       where: a.status != "needs_reauth",
       where: is_nil(a.cooldown_until) or a.cooldown_until < ^now,
       where: a.id not in ^exclude,
-      order_by: [asc: a.priority, asc: a.id],
+      # AnthropicAuth.rank/1: an account Pacing promoted goes first.
+      order_by: [asc: fragment("CASE WHEN ? IS NULL THEN 1 ELSE 0 END", a.pace_promoted_at), asc: a.priority, asc: a.id],
       limit: 1
     )
+  end
+
+  defp paid(exclude, now) do
+    leasable(exclude, now)
+    |> where([a], a.kind == "api_key")
     |> Repo.one()
-    |> case do
-      nil -> last_resort(exclude, now)
-      auth -> auth
-    end
+    |> tap(fn
+      nil -> :ok
+      a -> Logger.info("[anthropic_auths] every subscription account is out: leasing the API key #{a.label} (billed per token)")
+    end)
   end
 
   # 🔑 THE POLL'S MARGIN IS A PREFERENCE, NOT A LIMIT. The usage poll cools an
@@ -590,9 +737,10 @@ defmodule ClaudiverseServer.AnthropicAuths do
   defp last_resort(exclude, now) do
     from(a in AnthropicAuth,
       where: a.status != "needs_reauth",
+      where: a.kind != "api_key",
       where: a.cooldown_until >= ^now,
       where: a.id not in ^exclude,
-      order_by: [asc: a.priority, asc: a.id]
+      order_by: [asc: fragment("CASE WHEN ? IS NULL THEN 1 ELSE 0 END", a.pace_promoted_at), asc: a.priority, asc: a.id]
     )
     |> Repo.all()
     |> Enum.find(&margin_only?/1)
@@ -613,9 +761,11 @@ defmodule ClaudiverseServer.AnthropicAuths do
   # needed. It does NOT count as a lease: a usage read goes through here too,
   # and stamping last_leased_at for it showed an account the pool had never
   # handed out as leased (MEASURED 2026-10-10, at enrolment). lease/1 stamps.
+  # `margin_s`: refresh unless the token lives at least this long (60 s for a
+  # lease; more for host_pool/1, whose copies are used away from the server).
   @doc false
-  def valid_token(%AnthropicAuth{} = auth) do
-    if AnthropicAuth.token_valid?(auth) do
+  def valid_token(%AnthropicAuth{} = auth, margin_s \\ 60) do
+    if AnthropicAuth.token_valid?(auth, margin_s) do
       {:ok, auth}
     else
       # Serialise: concurrent leases at expiry collapse into one refresh.
@@ -625,7 +775,7 @@ defmodule ClaudiverseServer.AnthropicAuths do
         # what makes the lock useful rather than merely sequential.
         fresh = Repo.get(AnthropicAuth, auth.id)
 
-        if AnthropicAuth.token_valid?(fresh) do
+        if AnthropicAuth.token_valid?(fresh, margin_s) do
           {:ok, fresh}
         else
           do_refresh(fresh)
@@ -634,13 +784,17 @@ defmodule ClaudiverseServer.AnthropicAuths do
     end
   end
 
+  # The token endpoint's client: OAuth, or a stub a test puts in
+  # `:anthropic_oauth` (the refresh's success path has no other seam).
+  defp oauth, do: Application.get_env(:claudiverse_server, :anthropic_oauth, OAuth)
+
   defp do_refresh(%AnthropicAuth{} = auth) do
     case AnthropicAuth.decrypt_refresh_token(auth) do
       nil ->
         mark_needs_reauth(auth, "no refresh token stored")
 
       refresh_token ->
-        case OAuth.refresh(refresh_token) do
+        case oauth().refresh(refresh_token) do
           {:ok, tokens} ->
             apply_refresh(auth, tokens)
 
@@ -751,9 +905,64 @@ defmodule ClaudiverseServer.AnthropicAuths do
       auth: auth,
       auth_id: auth.id,
       label: auth.label,
+      kind: auth.kind,
       access_token: AnthropicAuth.decrypt_access_token(auth),
       expires_at: auth.expires_at,
       scopes: auth.scopes
+    }
+  end
+
+  # --- host agents' copies ------------------------------------------------------
+
+  # A host's copy must outlive its sync interval (the agent's default 5 min).
+  @host_pool_margin_s 600
+
+  @doc """
+  The subscription accounts' CURRENT access tokens, for a host agent's local
+  relay (HostChannel "pool_tokens"), which sends a pooled seat's requests
+  straight to Anthropic with them only while this server cannot serve it.
+  2026-12-08: the server hung ~40 min and no pooled seat, the ops seat meant
+  to fix it included, could make a model call.
+
+  `%{accounts: [%{id, label, access_token, expires_at, status,
+  cooldown_until}], order: [label], at: iso8601}`. `order` is pick/1's order
+  now: leasable accounts by rank, then those cooled only by the usage margin
+  (last_resort/2). An account outside it is cooling; it is listed so the
+  relay can take it once its cooldown has passed.
+
+  🔴 Never a refresh token: refresh tokens rotate, so only this server may
+  refresh (see the moduledoc). A token living less than `margin_s` is
+  refreshed HERE first (valid_token/2), so the host pulls a fresh one and
+  never needs to refresh. Never an API key either (x-api-key, not Bearer).
+  """
+  def host_pool(margin_s \\ @host_pool_margin_s) do
+    accounts =
+      list_auths()
+      |> Enum.filter(&(&1.kind == "oauth" and &1.status != "needs_reauth" and &1.access_token != nil))
+      |> Enum.flat_map(fn auth ->
+        case valid_token(auth, margin_s) do
+          {:ok, valid} ->
+            [valid]
+
+          {:error, reason} ->
+            Logger.warning("[anthropic_auths] host pull: #{auth.label} left out (#{inspect(reason)})")
+            []
+        end
+      end)
+      # A failed or short refresh: what is left must still be usable at all.
+      |> Enum.filter(&AnthropicAuth.token_valid?/1)
+      |> Enum.sort_by(&AnthropicAuth.rank/1)
+
+    {leasable, cooling} = Enum.split_with(accounts, &AnthropicAuth.leasable?/1)
+
+    %{
+      accounts:
+        Enum.map(accounts, fn a ->
+          %{id: a.id, label: a.label, access_token: AnthropicAuth.decrypt_access_token(a), expires_at: a.expires_at,
+            status: a.status, cooldown_until: a.cooldown_until}
+        end),
+      order: Enum.map(leasable ++ Enum.filter(cooling, &margin_only?/1), & &1.label),
+      at: now_iso()
     }
   end
 

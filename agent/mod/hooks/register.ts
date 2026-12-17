@@ -237,9 +237,20 @@ function poll($: any, gen: number, event?: string) {
         await registerSeat($)
         idleAgain($)
       }
-      poll($, gen)
+      poll($, gen, readinessHint())
     })
     .catch(() => pollFailed($, gen))
+}
+
+// Every poll says whether a turn is running, as the hooks' event names do.
+// The server reads it only while it does not know the seat's state, which is
+// after a blue/green switch: the new live copy starts each seat at "unknown"
+// (read as busy), and a seat that stayed idle through the switch, with no
+// failed poll to send "Stop" after, never told it otherwise. Its pings were
+// held for a turn that never came. MEASURED 2026-11-10: norgips-pm got no
+// pings from 09:43:53Z, the switch, to 12:09Z, the next switch.
+function readinessHint(): string {
+  return turnId ? 'UserPromptSubmit' : 'Stop'
 }
 
 // The server marks a seat busy when it hands over a prompt, and only a
@@ -254,11 +265,26 @@ function idleAgain($: any) {
   flush($)
 }
 
-// Slash commands a supervisor may run on a seat by cv_send. Only /compact: it
-// changes nothing but the context, and a long-running seat needs it. Any other
+// Slash commands a supervisor may run on a seat by cv_send. /compact changes
+// nothing but the context, and a long-running seat needs it. /mcp only as
+// `reconnect|enable|disable <server|all>` (0.13.0): bare /mcp opens a panel
+// that would hold the seat until someone answered it in its terminal, while
+// these steer without one (Claude Code 2.1.316 runs them headless). Any other
 // "/" text is refused here as prompt.submit would refuse it (the server
 // refuses it up front, so its sender is told).
-const INBOX_COMMANDS = new Set(['compact'])
+const INBOX_COMMANDS: Record<string, (args: string) => boolean> = {
+  compact: () => true,
+  mcp: (args) => /^(reconnect|enable|disable)\s+\S/.test(args),
+}
+const INBOX_COMMAND_HELP = '/compact, /mcp reconnect|enable|disable <server|all>'
+
+// The slash command an inbox text asks for, or null when it is a prompt. A
+// server that labels a seat's send "[FROM -> TO] " put the label in front of
+// the command (claudiverse_server before 2026-11-10), so a label is skipped.
+function inboxCommand(text: string): { command: string; args: string } | null {
+  const m = text.trim().match(/^(?:\[[^\]\n]* -> [^\]\n]*\]\s+)?\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/)
+  return m ? { command: m[1], args: (m[2] ?? '').trim() } : null
+}
 
 // The prompts of an inbox answer: JSON {prompts: [{text, id?, interrupt?}]}
 // from a server that knows format=json, else the text itself (one prompt).
@@ -365,16 +391,19 @@ function releaseAfterAbort($: any) {
 }
 
 function deliver($: any, text: string, meta: { id?: string; interrupt?: boolean } = {}) {
-  const slash = text.trim().match(/^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/)
+  const slash = inboxCommand(text)
   if (slash) {
-    const [, command, args] = slash
-    if (!INBOX_COMMANDS.has(command)) {
-      $.ui.log(`claudiverse: /${command} from the inbox was not run (only ${[...INBOX_COMMANDS].map((c) => '/' + c).join(', ')} is)`)
+    const { command, args } = slash
+    const allowed = INBOX_COMMANDS[command]
+    if (!allowed || !allowed(args)) {
+      $.ui.log(`claudiverse: /${command}${args ? ' ' + args : ''} from the inbox was not run (only ${INBOX_COMMAND_HELP} are)`)
       idleAgain($)
       return
     }
     // Queued until the session is idle, and it is not a turn: idle again after.
-    $.command.run({ command, args: args ?? '' })
+    // Its answer ("Reconnected 3 MCP servers") is logged, so the pane shows it.
+    $.command.run({ command, args })
+      .then((r: any) => { if (typeof r?.text === 'string' && r.text.trim()) $.ui.log(`claudiverse: /${command} ${args}: ${r.text.trim()}`) })
       .catch((err: unknown) => $.ui.log(`claudiverse: /${command} from the inbox failed: ${String((err as any)?.message ?? err)}`))
       .finally(() => idleAgain($))
     return
@@ -694,6 +723,13 @@ export const register: Register = (on, options) => {
       profile_id: clean(await $.env.get('CLAUDIVERSE_PROFILE')),
       profile_revision: clean(await $.env.get('CLAUDIVERSE_PROFILE_REVISION')),
       tmux_session: clean(await $.env.get('CLAUDIVERSE_TMUX')),
+      // The launcher's paging opt-in (cv-spawn --carry-env CLAUDIVERSE_NOTIFY with
+      // CLAUDIVERSE_NOTIFY=1): the server's seat flag behind cv_request_human. Sent ONLY
+      // when set: a seat without it reports nothing and its row keeps what it has, since
+      // paging there comes from a profile or the operator's switch. Before 0.13.2 the mod
+      // never sent it, so a launcher's opt-in showed the tool but the server refused it
+      // (the docker-host maintenance seats, 2026-12-04).
+      notify: (await $.env.get('CLAUDIVERSE_NOTIFY')) === '1' ? '1' : undefined,
     }
 
     await $.command.register({ name: 'claudiverse', description: "Shows this seat's link to the claudiverse server" })
@@ -805,6 +841,35 @@ export const register: Register = (on, options) => {
       }
     }
     return r
+  })
+
+  // Claude Code's own worktrees (a subagent's isolation, EnterWorktree) made by
+  // cv-worktree: their files clones of the main checkout's, the repo's
+  // gitignored inputs provisioned (agent/tools/cv-worktree.mjs). Same place
+  // and branch as Claude Code's own: <repo>/.claude/worktrees/<name>, branch
+  // worktree-<name>. Anything that goes wrong falls back to Claude Code's own
+  // `git worktree add`: this may cost a worktree its savings, never the worktree.
+  on('classic.WorktreeCreate', async ($, e: any, next) => {
+    try {
+      const tool = (await $.env.get('CLAUDIVERSE_WORKTREE_BIN'))?.trim() || `${$.plugin.root}/../../agent/tools/cv-worktree.mjs`
+      const top = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: e.cwd })
+      const common = top.stdout.trim()
+      if (top.exitCode !== 0 || !common.endsWith('/.git')) return next(e)
+      const repo = common.slice(0, -'/.git'.length)
+      const dest = `${repo}/.claude/worktrees/${e.name}`
+      const r = await $.process.run(['node', tool, 'create', dest, '--repo', repo, '--branch', `worktree-${e.name}`, '--json'],
+        { cwd: repo, timeoutMs: 600_000 })
+      if (r.exitCode !== 0) {
+        $.ui.log(`claudiverse: cv-worktree failed (${r.stderr.trim().split('\n').at(-1)}); Claude Code makes the worktree instead`)
+        return next(e)
+      }
+      const made = JSON.parse(r.stdout)
+      if (made.method !== 'clone') $.ui.log(`claudiverse: worktree ${e.name} was COPIED (this filesystem cannot clone)`)
+      return { worktreePath: made.path }
+    } catch (err) {
+      $.ui.log(`claudiverse: cv-worktree unavailable (${String((err as any)?.message ?? err)}); Claude Code makes the worktree instead`)
+      return next(e)
+    }
   })
 
   // What is still in flight as main's turn ends, by the engine's own count.
@@ -927,7 +992,7 @@ export const register: Register = (on, options) => {
     registration.title = name
     if (await registerSeat($)) {
       onlineStatus($)
-      poll($, ++pollGen)
+      poll($, ++pollGen, readinessHint())
     }
     return r
   })

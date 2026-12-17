@@ -11,6 +11,8 @@ Two consumers lease from the pool:
 
 For the operator's view (adding an account in the web panel) see [../../guide/2-accounts.md](../../guide/2-accounts.md).
 
+The pool can also hold **API keys** (`kind: "api_key"`): pay-per-token Console keys, used as extra capacity once every subscription account is out. See [API-key accounts](#api-key-accounts).
+
 ## How it works
 
 ### Why the server is the only refresher
@@ -144,11 +146,37 @@ Notes on the diagram:
 
 ### Choosing an account (`pick`)
 
-1. Candidates are accounts whose status is not `needs_reauth`, whose `cooldown_until` is null or in the past, and whose id is not in `exclude_ids`. The lowest `priority` wins, then the lowest `id`.
+1. Candidates are subscription accounts (`kind: "oauth"`), free API keys (`billing: "free"`), and API keys whose `ahead_until` is in the future, whose status is not `needs_reauth`, whose `cooldown_until` is null or in the past, and whose id is not in `exclude_ids`. The lowest `priority` wins, then the lowest `id`.
 2. If there are none, the **last resort** applies. Among accounts that are not `needs_reauth`, not excluded and still cooling (`cooldown_until` in the future), in priority order, the first whose cooldown is "margin only" is leased anyway. Margin only means all of: `cooldown_reason` ends with `(usage poll)` (set by the poller, not a 429 report), at least one limit has a readable percent, and every readable limit is under 100. The idea: the poll's 95% margin is a preference for moving seats off an account before it runs dry, not a real limit, and when every account is cooling it is better to use one that still has room than to serve nothing. A 429-derived cooldown, or any limit at 100%, is never a last resort. Each last-resort lease is logged.
-3. If still nothing, the lease fails with `no_available_auth`.
+3. If still nothing, a **credit API key** that passes the test in step 1 is leased, lowest `priority` first, and the lease is logged ("billed per token"). An API key never jumps steps 1 and 2, whatever its priority: a subscription's last 5% costs nothing.
+4. If still nothing, the lease fails with `no_available_auth`.
 
 `current_id` is the id `pick` would return right now. It differs from the preferred (first-priority) account while that one is cooling or needs re-auth.
+
+In steps 1 and 2, an account that **pacing** has promoted (`pace_promoted_at` set) sorts before every other, whatever its priority (`AnthropicAuth.rank/1`: promoted, then priority, then id). It is still skipped while cooling or needing re-auth.
+
+### Pacing (2026-12-02)
+
+An account with a `pace_target` (a weekly percent, 10–99) is kept as the **failover** for most of its week and promoted ahead of the priority order only **late** in the week: just early enough to spend its weekly limit down to the target by its reset. It is meant for the account with no 5-hour limit (work, Ultra): spent early, it would leave only 5-hour-limited accounts at the end of the week; never spent, its week is wasted. The operator: "the point of the failover is that work should last to just about its reset".
+
+Every usage poll (`AnthropicAuths.Pacing.run/1`, from the usage poller):
+
+| Input | Learned from |
+|---|---|
+| percent now, reset | the account's usage snapshot (`seven_day.utilization_precise`) |
+| USD per 1% of its week | the list-price weight UsageStats recorded on it, over its weekly percent's rise since this week's first usage sample that UsageStats also covers (at least 3 points); kept on the account (`pace_usd_per_pct`) for the next week |
+| fleet demand | the Claude list-price weight per hour over the last 24 h, across all pool accounts |
+
+`hours_needed` = (target − percent) ÷ (demand × 0.75 ÷ USD-per-1%): the hours it would take while promoted, with demand discounted by a caution factor.
+
+- **Promote** when `hours_needed` + margin ≥ the hours left to its reset. The margin is the larger of 2 h and a quarter of `hours_needed`.
+- **Stay promoted** until the target is reached, the week resets, or it is more than 6 h ahead of that line (a load spike did the work).
+- **Warn, never act**, once per week, when it runs more than 12 points ahead of an even pace (target × the fraction of the week gone): it would run dry before its reset. A `pace_warning` pool event (to `@pool` and `@pool:all` watchers) carries the text.
+- **Hold** (and say why) while something is unknown: no usage reading, no USD per 1% yet, no demand.
+
+A promotion or demotion moves seats like any other change of the best account; the pool ping names the cause `pace`. The last decision is in `pace_note` (GET /api/anthropic_auths).
+
+Set it with `POST /api/anthropic_auths/:id/pace {"target": 97}` (app or super token); `{"target": null}` stops pacing and demotes. An API key is never paced.
 
 Having chosen, the pool makes sure the token is valid (refreshing under the lock if needed) and stamps `last_leased_at`. If the chosen account's refresh fails with a rejection, that one call fails with `needs_reauth` (the account is marked, and the next `pick` skips it); the pool does not retry another account within the same call.
 
@@ -213,6 +241,23 @@ Rows are upserted on `instance_id` when the client sends one, otherwise on `titl
 ### How the API proxy uses the pool
 
 A pooled seat sends the bearer `cv-pool`. `ClaudiverseServer.Proxy.Credentials` holds one cached lease for all pooled seats and calls `AnthropicAuths.lease/0` to fill it. The cache is renewed when the token is within 120 seconds of expiry, every 5 minutes (so seats move back to a recovered preferred account), after `Credentials.reset/0` (preference change, upgrade/degrade), or after an upstream rejection. Upstream 429 and 401 go through `report_rate_limited/3` and `report_unauthorized/1` with an in-flight guard: a report naming an account that is no longer the current lease is dropped, so the burst of 429s from one exhausted account cools it only once. Assignments are written with the `proxy-*` `via` values, once per change of a seat's account. Details are in [api-proxy.md](api-proxy.md).
+
+### API-key accounts
+
+An API-key account (`kind: "api_key"`, added 2026-11-27) holds a Console API key instead of an OAuth login. It is billed per token, and its cap is the **spend limit set in the Console**: the server keeps no running dollar total. Where it stands in line depends on `billing`:
+
+- **`free`**: a monthly allowance that resets on the 1st, so allowance left at the end of the month is lost. A free key is a step-1 candidate in `pick` and competes with the subscriptions by `priority`. The operator's order on 2026-11-27: `temporary` (10), the two free keys (11, 12), then `personal` and `work`.
+- **`credit`** (the default): a prepaid balance, so real money. Leased only after every subscription, including those inside their usage margin (`pick`, step 3).
+
+- **Adding one.** `POST /api/anthropic_auths/api_key` with `{label, key, priority?, billing?, ahead_until?}` (app or super token). Without `key`, only the given settings of an existing API key change: no check, and its cooldown stays. The key is checked first with a free `GET /v1/models` and stored encrypted; it is never returned by any endpoint. A new key's priority defaults to 1000. Posting the same label again replaces the key and clears its cooldown, which is how the account comes back after a top-up or a raised limit; `priority` and `ahead_until` left out keep their values. A label held by a subscription account is refused.
+- **Ahead of the subscriptions, for a while.** Until `ahead_until` (ISO 8601 or unix seconds; `null` clears it; anything else is a 400) a credit key is also a step-1 candidate. A free key does not need it.
+- **Only the proxy spends it.** `POST /api/anthropic_auths/lease`, `/:id/rate_limited` and `/:id/unauthorized` hand the token to the caller, so they never return an API key. When only a key is left, those endpoints answer `no_available_auth` as before.
+- **Request shape.** The proxy sends `x-api-key: <key>`, removes the seat's `authorization` header, drops the `oauth-*` and `claude-code-*` betas from `anthropic-beta`, and rewrites `user-agent` to the pi coding harness's (`pi/0.84.0 (darwin; node/v22.19.0; arm64)`). Everything else goes through unchanged. Measured live 2026-11-27: on a key with credit, the API answers its empty-balance error to a `claude-cli/*` user-agent, a `claude-code-*` beta, or a system prompt whose first text starts "You are Claude Code" (that one the proxy pads with a dash block); plain requests on the same key answer 200. All three markers must be absent; fixing any one alone still gets the refusal.
+- **Spend refusal.** The API answers 400 `invalid_request_error` when the spend limit or the prepaid credit is gone ("You have reached your specified API usage limits. You will regain access on …", "Your credit balance is too low …"). The proxy holds an API key's 400s. One matching that wording cools the key until the date the message names (else the 1st of next month, 00:00 UTC), and the request moves to the next account. With nowhere to go, the seat gets the API's 400 as it was sent. Any other 400 is relayed and cools nothing.
+- **401.** A revoked key is marked `needs_reauth` ("API key rejected with HTTP 401") and the request moves on. It has no refresh token; adding the key again is the only way back.
+- **No usage.** The usage poller skips API keys (`refresh_usage/1` returns `{:error, :api_key_has_no_usage}`), and `token_valid?/1` is always true, since a key does not expire.
+- **Never preferred.** `POST /:id/preferred` on an API key is a 400, and choosing another account renumbers only the subscriptions.
+- **Moving back.** The proxy's cached lease is renewed every 5 minutes, so pooled seats leave the key within 5 minutes of a subscription becoming leasable again.
 
 ### `pool` events
 
@@ -313,6 +358,7 @@ All routes are under `/api` and need a Bearer token (the `:authenticated` pipeli
 | `GET /api/anthropic_auths` | List accounts, current account and seat assignments. |
 | `POST /api/anthropic_auths/authorize` | Start enrolment. |
 | `POST /api/anthropic_auths/complete` | Finish enrolment. |
+| `POST /api/anthropic_auths/api_key` | Add or replace a pay-per-token API key (app or super token). |
 | `POST /api/anthropic_auths/:id/reauthorize/complete` | Re-authorize this account from a fresh `authorize` (app or super token). |
 | `POST /api/anthropic_auths/:id/usage` | Read usage now. |
 | `GET /api/anthropic_auths/usage_history` | Each account's use of its weekly limit per local day (any token). |

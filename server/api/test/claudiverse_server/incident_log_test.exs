@@ -39,6 +39,37 @@ defmodule ClaudiverseServer.IncidentLogTest do
     refute File.read!(path) =~ "SECRET-PARAM"
   end
 
+  test "the standby's 503 on /api/health/active is not an incident; a 503 elsewhere still is", %{path: path} do
+    for {route, status} <- [{"/api/health/active", 503}, {"/api/health", 503}, {"/api/health/active", 500}] do
+      conn = %Plug.Conn{Phoenix.ConnTest.build_conn(:get, route) | status: status}
+      IncidentLog.handle_event([:phoenix, :endpoint, :stop], %{}, %{conn: conn}, nil)
+    end
+
+    assert Enum.map(lines(path), &{&1["route"], &1["status"]}) == [{"/api/health", 503}, {"/api/health/active", 500}]
+  end
+
+  test "a download the client closed is neither an exception nor a 500; another exception still is", %{path: path} do
+    conn = %Plug.Conn{Phoenix.ConnTest.build_conn(:get, "/api/files/abc") | status: 500}
+    closed = %Plug.Conn.WrapperError{conn: conn, kind: :error, stack: [],
+      reason: %Bandit.TransportError{message: "Unrecoverable error: closed", error: :closed}}
+
+    task = Task.async(fn ->
+      IncidentLog.handle_event([:phoenix, :router_dispatch, :exception], %{}, %{conn: conn, route: "/api/files/:file_id", kind: :error, reason: closed, stacktrace: []}, nil)
+      IncidentLog.handle_event([:phoenix, :endpoint, :stop], %{}, %{conn: conn}, nil)
+    end)
+    Task.await(task)
+    refute File.exists?(path) and lines(path) != []
+
+    # The same request process marker never leaks into another request.
+    other = Task.async(fn -> IncidentLog.handle_event([:phoenix, :endpoint, :stop], %{}, %{conn: conn}, nil) end)
+    Task.await(other)
+    assert [%{"status" => 500}] = lines(path)
+
+    reset = %Bandit.TransportError{message: "Unrecoverable error: timeout", error: :timeout}
+    IncidentLog.handle_event([:phoenix, :router_dispatch, :exception], %{}, %{conn: conn, route: "/api/files/:file_id", kind: :error, reason: reset, stacktrace: []}, nil)
+    assert Enum.count(lines(path), &(&1["kind"] == "exception")) == 1
+  end
+
   test "a numeric path segment is collapsed so counts group by route", %{path: path} do
     conn = %Plug.Conn{Phoenix.ConnTest.build_conn(:get, "/api/tasks/714") | status: 500}
     IncidentLog.handle_event([:phoenix, :endpoint, :stop], %{}, %{conn: conn}, nil)

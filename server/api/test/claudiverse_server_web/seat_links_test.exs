@@ -500,6 +500,37 @@ defmodule ClaudiverseServerWeb.SeatLinksTest do
     assert pending(ctx) == %{}
   end
 
+  # --- accept-all (SeatSettings) ---------------------------------------------
+
+  @accept_all %{"hookSpecificOutput" => %{"hookEventName" => "PermissionRequest", "decision" => %{
+    "behavior" => "allow",
+    "updatedPermissions" => [%{"type" => "setMode", "mode" => "acceptEdits", "destination" => "session"}]}}}
+
+  test "accept-all answers yes at once, in accept-edits mode, polled or held, and offers nothing to the apps", ctx do
+    {:ok, _} = ClaudiverseServer.SeatSettings.put(ctx.user.id, "seat-x", %{"accept_all" => true})
+
+    {us, r} = :timer.tc(fn -> decision(Task.await(poll_permission(ctx, %{wait: 5}), 7_000)) end)
+    assert r == @accept_all
+    assert us < 1_000_000, "answered at once, not after the poll's wait"
+    assert decision(Task.await(ask_permission(ctx), 5_000)) == @accept_all
+    assert pending(ctx) == %{}
+  end
+
+  test "accept-all still sends a plan approval to the operator", ctx do
+    {:ok, _} = ClaudiverseServer.SeatSettings.put(ctx.user.id, "seat-x", %{"accept_all" => true})
+    plan = Task.async(fn -> post(ctx, "/api/hooks/seat/seat-x/permissionrequest", Map.merge(@perm_input, %{tool_name: "ExitPlanMode", wait: 1})) end)
+    assert %{"pending" => true} = decision(Task.await(plan, 5_000))
+  end
+
+  test "accept-all is one seat's: another seat's switch, or one turned off, answers nothing", ctx do
+    {:ok, _} = ClaudiverseServer.SeatSettings.put(ctx.user.id, "other-seat", %{"accept_all" => true})
+    assert %{"pending" => true} = decision(Task.await(poll_permission(ctx, %{wait: 1}), 5_000))
+
+    {:ok, _} = ClaudiverseServer.SeatSettings.put(ctx.user.id, "seat-x", %{"accept_all" => true})
+    {:ok, _} = ClaudiverseServer.SeatSettings.put(ctx.user.id, "seat-x", %{"accept_all" => false})
+    assert %{"pending" => true} = decision(Task.await(poll_permission(ctx, %{wait: 1}), 5_000))
+  end
+
   test "a permission prompt is held, shown in the Room, and allowed from the panel", ctx do
     t = ask_permission(ctx)
     rid = held_request_id(ctx)

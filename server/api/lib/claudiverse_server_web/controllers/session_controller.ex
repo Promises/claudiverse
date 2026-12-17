@@ -114,6 +114,14 @@ defmodule ClaudiverseServerWeb.SessionController do
         _ -> attrs
       end
 
+    # What the runtime can do (claudiverse-pi-seat 0.6.0: ["queue"]). Absent
+    # is no news, as above; a list, even empty, is the runtime's answer.
+    attrs =
+      case Map.get(params, "capabilities") do
+        caps when is_list(caps) -> Map.put(attrs, :capabilities, Enum.filter(caps, &is_binary/1))
+        _ -> attrs
+      end
+
     # A profile's seat is what its profile says (fleet, notify, origin).
     attrs = ClaudiverseServer.Profiles.registration_attrs(user.id, attrs)
 

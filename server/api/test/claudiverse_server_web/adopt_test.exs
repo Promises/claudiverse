@@ -214,6 +214,21 @@ defmodule ClaudiverseServerWeb.AdoptTest do
     assert %{"blocked" => nil, "suggested" => %{"machine" => "m5"}} = Task.await(task)
   end
 
+  test "the suggested mode is the one the seat's room heard, else auto; never the row's \"default\" placeholder", ctx do
+    # The row says "default" (its schema default), and nothing has reported a mode.
+    seat_id = ctx.seat.id
+    Repo.update_all(from(s in Session, where: s.id == ^seat_id), set: [permission_mode: "default"])
+    chan = agent!(ctx)
+    {_, out} = preview(ctx, chan, %{"ok" => true, "result" => @found})
+    assert out["suggested"]["permission_mode"] == "auto"
+
+    # The seat reported plan mode to its room: that is what it runs in.
+    {:ok, pid} = ClaudiverseServer.Sessions.Supervisor.start_room(seat_id, owner_id: ctx.user.id)
+    :sys.replace_state(pid, &%{&1 | permission_mode: "plan"})
+    {_, out} = preview(ctx, chan, %{"ok" => true, "result" => @found})
+    assert out["suggested"]["permission_mode"] == "plan"
+  end
+
   test "a stock+mod seat is suggested pooled", ctx do
     seat_id = ctx.seat.id
     Repo.update_all(from(s in Session, where: s.id == ^seat_id), set: [client_version: "2.1.292 (Claude Code) [claudiverse-mod]"])

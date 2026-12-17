@@ -8,8 +8,10 @@
 import Config
 
 # Request parameters are logged at debug level: never a password, a token
-# (a pasted GitHub token, a join code's seat token) or a secret.
-config :phoenix, :filter_parameters, ["password", "token", "secret"]
+# (a pasted GitHub token, a join code's seat token), a key (a Trello API key,
+# a Z.ai key: both arrive as "key") or a secret. A name is filtered when it
+# CONTAINS one of these.
+config :phoenix, :filter_parameters, ["password", "token", "secret", "key"]
 
 config :claudiverse_server,
   ecto_repos: [ClaudiverseServer.Repo],

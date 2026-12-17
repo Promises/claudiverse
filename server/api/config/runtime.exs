@@ -33,6 +33,31 @@ if config_env() == :prod do
     database: database_path,
     pool_size: String.to_integer(System.get_env("POOL_SIZE") || "5")
 
+  # The freebuff shim's address (Proxy.Freebuff). The default 127.0.0.1:8792
+  # suits a bare-metal server; in compose the server runs in a container, so
+  # the shim is reached on the backend network's gateway, where its unit binds
+  # (deploy/freebuff-shim.service: FBHOST=10.231.40.1). Never 0.0.0.0.
+  if shim = System.get_env("FREEBUFF_SHIM_URL") do
+    config :claudiverse_server, :freebuff_shim_url, shim
+  end
+
+  # omniroute-free (Proxy.Omniroute), the same way: its container publishes
+  # on the backend network's gateway, beside the freebuff shim.
+  if omniroute = System.get_env("OMNIROUTE_FREE_URL") do
+    config :claudiverse_server, :omniroute_free_url, omniroute
+  end
+
+  # Hosts whose agent may pull the pool's access tokens for its local relay
+  # (HostChannel "pool_tokens"): comma-separated host names as they join
+  # (host:<name>), default NONE. Never a host whose GLM/DeepSeek workers run
+  # as the agent's user.
+  config :claudiverse_server,
+         :pool_token_hosts,
+         (System.get_env("CV_POOL_TOKEN_HOSTS") || "")
+         |> String.split(",", trim: true)
+         |> Enum.map(&String.trim/1)
+         |> Enum.reject(&(&1 == ""))
+
   # Scheduled verified snapshots. Off unless SNAPSHOT_DIR is set, so enabling
   # it is a deliberate act with a chosen destination — never a default that
   # quietly fills whatever directory the server happened to start in.

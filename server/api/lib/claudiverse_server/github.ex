@@ -87,7 +87,7 @@ defmodule ClaudiverseServer.GitHub do
   What `user_id`'s seats watch of GitHub, and how each is read: one entry per
   title (`gh:…`, `@github`), with the seats watching it; for a repository, the
   token that reads it (the least privileged that reaches it: GitHub.Poller)
-  or nil if none does, and when it was last read.
+  or nil if none does, how it reaches it (`via`), and when it was last read.
   """
   def subscriptions(user_id) do
     usable = user_id |> list() |> Enum.reject(&(&1.status == "unauthorized"))
@@ -99,22 +99,28 @@ defmodule ClaudiverseServer.GitHub do
 
     for {title, seats} <- Enum.sort(by_title) do
       repo = Poller.repo_of(title)
-      token = repo && Poller.route(usable, repo)
+      {token, via} = (repo && Poller.reader(user_id, usable, repo)) || {nil, nil}
 
       %{
         title: title,
         seats: Enum.sort(seats),
         repo: repo,
         token: token && %{id: token.id, label: token.label, kind: token.kind},
+        # How the token reaches it: "listed" (its list of repositories has it)
+        # or "public" (a public repository no token lists).
+        via: via && Atom.to_string(via),
         reached: if(repo, do: token != nil, else: usable != []),
         # Why a repository is not read: no token reaches it, or a token's list
         # of repositories was never loaded (the poller loads it on its next tick).
         unreached: cond do
           repo == nil or token != nil -> nil
           Enum.any?(usable, &(&1.repos == nil)) -> "repos_not_loaded"
+          # Not in any token's list, and the poller has not yet asked GitHub
+          # whether it is public (its next tick, within 15 s).
+          not Poller.public_checked?(user_id, repo) -> "public_pending"
           true -> "no_token"
         end,
-        last_read_at: repo && Cursor.read_at(user_id, "repo:" <> repo)
+        last_read_at: repo && Cursor.read_at(user_id, Poller.source_of(title))
       }
     end
   end

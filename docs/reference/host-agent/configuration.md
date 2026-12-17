@@ -87,6 +87,8 @@ The function only routes through the relay when `ANTHROPIC_BASE_URL` is empty an
 | `max_seats` | number | `10` | no | start | [Starting seats](starting-seats.md) |
 | `min_interval_s` | number (seconds) | `10` | no | start | [Starting seats](starting-seats.md) |
 | `relay_port` | integer | unset (relay off) | no | start | [Local relay](relay.md) |
+| `relay_pool_sync` | boolean | `false` | no | start | [Local relay](relay.md#the-pool-sync) |
+| `relay_pool_sync_s` | number (seconds) | `300` | no | start | [Local relay](relay.md#the-pool-sync) |
 
 Notes on individual keys:
 
@@ -102,7 +104,9 @@ Notes on individual keys:
 - **`claude_config_dir`, `claude_json`.** Because the file is spread over the defaults, setting either key replaces the value derived from `CLAUDE_CONFIG_DIR`. A runtime's own `config_dir` takes precedence for seats on that runtime.
 - **`max_seats`.** Counts only seats this agent started and that still have a tmux session. Refusal text: `this machine already runs <n> app-started seats (max <max_seats>)`.
 - **`min_interval_s`.** Minimum time between starts. Refusal text: `at most one spawn per <min_interval_s> s`.
-- **`relay_port`.** Enables the relay only when it is an integer greater than 0. The relay listens on `127.0.0.1` only.
+- **`relay_port`.** Enables the relay only when it is an integer greater than 0. The relay listens on `127.0.0.1` only. The agent then pulls the pool's access tokens over its channel for the relay, and passes the port to `cv-spawn` as `CV_SPAWN_RELAY_PORT`, so pooled seats go through the relay.
+- **`relay_pool_sync`.** `true` makes the agent pull the pool's access tokens for its relay. Default off. The server must also list this host in `CV_POOL_TOKEN_HOSTS`, or it refuses. Never on a machine whose GLM/DeepSeek workers run as this user.
+- **`relay_pool_sync_s`.** How often the relay's copy of the pool's access tokens is pulled from the server (also on every join). Below 30, or not a number, gives 300. The copy is kept in memory only; the agent never refreshes a token.
 
 ### `runtimes.<name>` keys
 
@@ -142,6 +146,9 @@ These are fixed in the code and cannot be configured.
 | relay server skip | 30 s | After a connection failure the relay goes direct to Anthropic for this long. [Local relay](relay.md) |
 | relay connect timeout | 3 s | Connect timeout, and timeout of the `whoami` lookup. |
 | relay title cache | 60 s | How long a session's seat title is cached. Only successful lookups are cached. |
+| relay token expiry margin | 60 s | A synced pool token that expires sooner is not sent. |
+| relay local cooldown | 15 min | A synced pool token Anthropic answered `429` without a reset time is skipped this long. |
+| pool sync reply timeout | 30 s | How long the agent waits for the server's `pool_tokens` reply. |
 | seat title pattern | `^[A-Za-z0-9._-]{1,64}$` | Titles, profile names, fleet names, MCP server names. |
 | runtime name pattern | `^[A-Za-z0-9.+_-]{1,64}$` | Runtime names. |
 | model pattern | `^[A-Za-z0-9._:\[\]-]{1,100}$` | A profile's `model`. |

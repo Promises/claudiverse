@@ -4,7 +4,7 @@ defmodule ClaudiverseServer.AutoResume do
   `continue` once the server can serve it again, instead of sitting idle until
   someone types it.
 
-  Two causes, both seen by the API proxy (ClaudiverseServerWeb.ProxyPlug):
+  Three causes. Two are seen by the API proxy (ClaudiverseServerWeb.ProxyPlug):
 
   - **The pool was empty.** A pooled model call was refused with
     `no_available_auth`. The seat is nudged once an account is leasable again
@@ -14,6 +14,15 @@ defmodule ClaudiverseServer.AutoResume do
     seat when the server went down. Every row still `in_flight` at boot is such
     a seat; it is nudged once the grace period after boot has passed, so the
     seat's own retries and its reconnection come first.
+
+  The third is reported by a host agent (Reboots):
+
+  - **Its machine rebooted.** The agent's safe reboot (0.23+) brought the
+    machine's seats back on their conversations, and a seat that was mid-turn
+    when the agent's list was taken lost that turn. It is nudged once it is
+    back (a running row with its title and conversation) and idle. Given up,
+    and logged, if that has not happened within `reboot_timeout_s/0`: a seat
+    that never came back must not get a `continue` hours later.
 
   The nudge goes through the seat's normal reject-busy delivery
   (`Room.send_message/2`), so it never lands mid-turn: a busy seat gets it when
@@ -39,12 +48,16 @@ defmodule ClaudiverseServer.AutoResume do
 
   @text "continue"
   @grace_s 60
+  @reboot_timeout_s 1800
 
   @doc "What a nudged seat receives, as a user prompt."
   def text, do: @text
 
   @doc "Seconds after boot before a seat whose stream the restart cut is nudged."
   def grace_s, do: Application.get_env(:claudiverse_server, __MODULE__, [])[:grace_s] || @grace_s
+
+  @doc "Seconds after a machine reopened its seats within which a mid-turn seat gets its continue."
+  def reboot_timeout_s, do: Application.get_env(:claudiverse_server, __MODULE__, [])[:reboot_timeout_s] || @reboot_timeout_s
 
   @doc "The incidents that are open (`stalled` or `nudged`)."
   def open do
@@ -147,6 +160,38 @@ defmodule ClaudiverseServer.AutoResume do
   end
 
   @doc """
+  A machine reopened its seats after a reboot, at `at` (Reboots.reopened/3):
+  each `{title, claude_session_id}` was mid-turn when its list was taken and
+  came back on that conversation. Each becomes a reboot incident, waiting for
+  its seat: one `continue` once a running row with that title and
+  conversation is idle. Returns the stalls opened.
+
+  Reboots calls this once per reopen (it remembers which it has seen), so
+  nothing here is opened twice for one reopen.
+  """
+  def reboot_reopened(user_id, seats, at) do
+    at = DateTime.truncate(at, :second)
+
+    for {title, sid} <- seats do
+      Logger.info("[auto_resume] #{title}: mid-turn when its machine rebooted; a continue follows once it is back and idle")
+
+      (get(user_id, title) || %Stall{user_id: user_id, seat_title: title})
+      |> Ecto.Changeset.change(
+        in_flight: false,
+        claude_session_id: sid,
+        state: "stalled",
+        reason: "reboot",
+        detail: "mid-turn when its machine's reboot list was taken",
+        stalled_at: at,
+        waiting: "seat",
+        nudged_at: nil,
+        nudged_session_id: nil
+      )
+      |> Repo.insert_or_update!()
+    end
+  end
+
+  @doc """
   An account's weekly limit reset: a pool incident already nudged gets one more
   `continue` when its seat's last call still failed. New capacity, at most
   once a week per account, so this cannot loop.
@@ -190,6 +235,7 @@ defmodule ClaudiverseServer.AutoResume do
 
   defp consider(%Stall{} = stall, now, leasable) do
     cond do
+      stall.reason == "reboot" and DateTime.diff(now, stall.stalled_at) > reboot_timeout_s() -> give_up(stall)
       stall.reason == "server_restart" and DateTime.diff(now, stall.stalled_at) < grace_s() -> waiting(stall, "grace")
       stall.reason == "no_available_auth" and not leasable -> waiting(stall, "pool")
       true -> attempt(stall, now)
@@ -226,14 +272,23 @@ defmodule ClaudiverseServer.AutoResume do
     end
   end
 
+  # The incident closes with no continue: its seat was not back and idle in time.
+  defp give_up(stall) do
+    Logger.warning("[auto_resume] #{stall.seat_title}: no continue after its machine's reboot: not back and idle " <>
+                     "within #{reboot_timeout_s()} s (it waited on #{stall.waiting || "nothing"}); given up")
+
+    stall |> Ecto.Changeset.change(state: "clear", waiting: "gave_up") |> Repo.update!()
+  end
+
   defp waiting(%Stall{waiting: w} = stall, w), do: stall
   defp waiting(stall, w), do: stall |> Ecto.Changeset.change(waiting: w) |> Repo.update!()
 
   # The seat's live row: running, not a proxy-only row, and the same Claude
-  # session when the stall knows it.
+  # session when the stall knows it: its own id, or the conversation a resumed
+  # seat's row records (a patched seat resumed reports a placeholder id).
   defp target(%Stall{user_id: user_id, seat_title: title, claude_session_id: sid}) do
     user_id
     |> Sessions.list_sessions_by_title(title, status: :running, limit: 5)
-    |> Enum.find(&(&1.type != :proxy and (sid == nil or &1.claude_session_id == sid)))
+    |> Enum.find(&(&1.type != :proxy and (sid == nil or &1.claude_session_id == sid or &1.conversation_id == sid)))
   end
 end

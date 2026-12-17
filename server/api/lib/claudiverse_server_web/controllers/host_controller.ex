@@ -4,8 +4,9 @@ defmodule ClaudiverseServerWeb.HostController do
 
   - `GET /api/hosts` — machines: online agents, hosts running seats, and
     every machine an agent has joined as, with `last_seen_at` (its agent's
-    last join or leave) and `spawn`, what a spawn may ask for there (nil
-    from an agent older than 0.13).
+    last join or leave), `spawn`, what a spawn may ask for there (nil
+    from an agent older than 0.13), and `reboot`, its safe reboot's state
+    (RebootController; nil while offline or from an agent before 0.23).
   - `GET /api/hosts/:host/recent_dirs` — past seats' working directories.
   - `GET /api/hosts/:host/ls?path=` — subfolders, answered by the agent.
   - `POST /api/hosts/:host/spawn` — APP TOKEN ONLY: start a seat; 202
@@ -48,6 +49,12 @@ defmodule ClaudiverseServerWeb.HostController do
   @title ~r/\A[A-Za-z0-9._-]{1,64}\z/
   # As the agent checks it: a model id or alias, with a [1m] suffix.
   @model ~r/\A[A-Za-z0-9._:\[\]-]{1,100}\z/
+  # A pi model id has its provider in front ("zai/glm-5.3-flash"); the agent
+  # checks it against its own list.
+  @pi_model ~r/\A[A-Za-z0-9._:\/-]{1,200}\z/
+  # pi's thinking levels; the agent checks them too.
+  @pi_efforts ~w(off minimal low medium high xhigh max)
+  @prompt_name ~r/\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\z/
   @max_prompt 20_000
   @runtimes ~w(claude pi)
   @max_write 8
@@ -83,6 +90,9 @@ defmodule ClaudiverseServerWeb.HostController do
           runtimes: get_in(online, [name, :runtimes]) || [],
           mcp: get_in(online, [name, :mcp]) || [],
           spawn: get_in(online, [name, :spawn]),
+          # The machine's safe reboot (agent 0.23+, Reboots): a list it offers
+          # after an unexpected reboot, one prepared, the last reopen.
+          reboot: get_in(online, [name, :reboot]),
           last_seen_at: Map.get(seen, name)}
       end)
 
@@ -120,18 +130,42 @@ defmodule ClaudiverseServerWeb.HostController do
     end
   end
 
+  @doc """
+  The permission mode a new seat starts in: the one asked for, auto when none
+  is. A GLM seat (Z.ai through the proxy) gets acceptEdits instead of auto:
+  Claude Code refuses auto mode on a model it does not know, and the seat
+  came up in manual mode, asking about every edit (oneplus-6-glm,
+  2026-11-13; the operator: "for glm it needs to be accept edits"). Any other
+  mode asked for is kept.
+  """
+  def spawn_mode(model, mode) do
+    case mode || "auto" do
+      "auto" -> if is_binary(model) and String.starts_with?(model, ["glm-", "deepseek-", "mistral-", "codestral-", "muse-"]), do: "acceptEdits", else: "auto"
+      other -> other
+    end
+  end
+
   def spawn(conn, %{"host" => host} = params) do
-    mode = params["mode"] || "auto"
     title = params["title"]
     prompt = params["prompt"]
     model = if params["model"] in [nil, ""], do: nil, else: params["model"]
+    mode = spawn_mode(model, params["mode"])
     pooled = params["pooled"]
     # runtime "pi": a pi seat (the panic seat, on the machine's own pi model),
     # its writes limited to `write` (folders; the agent checks them against its
     # roots). The agent refuses what does not apply to a pi seat.
     runtime = if params["runtime"] in [nil, ""], do: nil, else: params["runtime"]
     write = params["write"]
-    asked = Enum.reject([model && "model", is_boolean(pooled) && "pooled", runtime && "runtime", write && "write"], &(&1 in [nil, false]))
+    # A pi seat's thinking level (agent 0.19).
+    effort = if params["effort"] in [nil, ""], do: nil, else: params["effort"]
+    # A pi seat's system prompt: the name of a .md file in that machine's
+    # prompts folder; it REPLACES pi's coding prompt (operator 2026-12-13).
+    # The agent checks the name against the folder as it is now.
+    system_prompt = if params["system_prompt"] in [nil, ""], do: nil, else: params["system_prompt"]
+
+    asked =
+      Enum.reject([model && "model", is_boolean(pooled) && "pooled", runtime && "runtime", write && "write", effort && "effort",
+                   system_prompt && "system_prompt"], &(&1 in [nil, false]))
 
     cond do
       not Accounts.app_powers?(conn.assigns[:token_context]) ->
@@ -149,7 +183,7 @@ defmodule ClaudiverseServerWeb.HostController do
       not (is_nil(prompt) or (is_binary(prompt) and String.length(prompt) <= @max_prompt)) ->
         conn |> put_status(:bad_request) |> json(%{error: "prompt must be at most #{@max_prompt} characters"})
 
-      not (is_nil(model) or (is_binary(model) and Regex.match?(@model, model))) ->
+      not (is_nil(model) or (is_binary(model) and Regex.match?(if(runtime == "pi", do: @pi_model, else: @model), model))) ->
         conn |> put_status(:bad_request) |> json(%{error: "model must be a model name, like claude-haiku-5-5 or opus"})
 
       not (is_nil(pooled) or is_boolean(pooled)) ->
@@ -157,6 +191,12 @@ defmodule ClaudiverseServerWeb.HostController do
 
       not (is_nil(runtime) or runtime in @runtimes) ->
         conn |> put_status(:bad_request) |> json(%{error: "runtime must be one of #{Enum.join(@runtimes, ", ")}"})
+
+      not (is_nil(effort) or (runtime == "pi" and effort in @pi_efforts)) ->
+        conn |> put_status(:bad_request) |> json(%{error: "effort is a pi seat's thinking level: one of #{Enum.join(@pi_efforts, ", ")}"})
+
+      not (is_nil(system_prompt) or (runtime == "pi" and is_binary(system_prompt) and Regex.match?(@prompt_name, system_prompt))) ->
+        conn |> put_status(:bad_request) |> json(%{error: "system_prompt is a pi seat's prompt: the name of one of that machine's prompt files"})
 
       not (is_nil(write) or write_list?(write)) ->
         conn |> put_status(:bad_request) |> json(%{error: "write must be a list of 1-#{@max_write} folder paths"})
@@ -172,6 +212,8 @@ defmodule ClaudiverseServerWeb.HostController do
         args = if is_boolean(pooled), do: Map.put(args, "pooled", pooled), else: args
         args = if runtime, do: Map.put(args, "runtime", runtime), else: args
         args = if write, do: Map.put(args, "write", write), else: args
+        args = if effort, do: Map.put(args, "effort", effort), else: args
+        args = if system_prompt, do: Map.put(args, "system_prompt", system_prompt), else: args
 
         case Hosts.spawn(conn.assigns.current_user.id, host, args) do
           {:ok, spawn_id} -> conn |> put_status(:accepted) |> json(%{spawn_id: spawn_id})

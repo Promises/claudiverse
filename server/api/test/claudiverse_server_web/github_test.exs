@@ -168,6 +168,13 @@ defmodule ClaudiverseServerWeb.GitHubTest do
     assert Map.keys(by) == ["@github", "gh:@me", "gh:example-org/example-repo#7", "gh:example-org/example-repo:prs", "gh:nobody/unreached", "gh:someone-else/their-repo"]
     assert %{"seats" => ["seat-a"], "repo" => "example-org/example-repo", "token" => %{"label" => "personal"}, "reached" => true} = by["gh:example-org/example-repo:prs"]
     assert %{"token" => %{"label" => "collab", "kind" => "classic"}} = by["gh:someone-else/their-repo"]
+    # Not yet looked up (the poller asks GitHub whether it is public on its next tick).
+    assert %{"token" => nil, "reached" => false, "unreached" => "public_pending"} = by["gh:nobody/unreached"]
+
+    # Looked up and not public: no token reaches it.
+    :ets.insert(ClaudiverseServer.GitHub.Poller.Public, {{ctx.user.id, "nobody/unreached"}, nil, System.monotonic_time(:second)})
+    subs = as(ctx.api) |> get("/api/github/subscriptions") |> json_response(200) |> Map.fetch!("subscriptions")
+    by = Map.new(subs, &{&1["title"], &1})
     assert %{"token" => nil, "reached" => false, "unreached" => "no_token"} = by["gh:nobody/unreached"]
     assert %{"unreached" => nil} = by["gh:example-org/example-repo:prs"]
 

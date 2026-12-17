@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { heldMessages, promptQueue, secondsLeft, sendNotice } from "./outbox";
+import { editable, heldMessages, promptQueue, queueLabel, secondsLeft, sendNotice } from "./outbox";
 
 describe("the seat's queue", () => {
   test("keeps the items it can show, in order, and reads any other state as queued", () => {
@@ -50,5 +50,37 @@ describe("held messages", () => {
 
   test("a held Send counts as sent", () => {
     expect(sendNotice({ status: "held", message_id: "x", deliver_at: "2026-10-16T08:00:15.000Z" })).toBeNull();
+  });
+
+  test("a Send queued on a pi seat counts as sent", () => {
+    expect(sendNotice({ status: "queued", message_id: "x" })).toBeNull();
+  });
+});
+
+describe("a pi seat's queue (claudiverse-pi-seat 0.6.0)", () => {
+  test("keeps each entry's kind, source and steering state; a Claude seat's entries gain no kind", () => {
+    const raw = [
+      { id: "a", text: "fix it", state: "queued", kind: "followUp", source: "cv" },
+      { id: "b", text: "stop that", state: "steering", kind: "steer", source: "app" },
+      { id: "c", text: "claude's", state: "queued" },
+      { id: "d", text: "odd kind", state: "queued", kind: "sideways" },
+    ];
+    expect(promptQueue(raw)).toEqual([
+      { id: "a", text: "fix it", queued_at: undefined, state: "queued", kind: "followUp", source: "cv" },
+      { id: "b", text: "stop that", queued_at: undefined, state: "steering", kind: "steer", source: "app" },
+      { id: "c", text: "claude's", queued_at: undefined, state: "queued" },
+      { id: "d", text: "odd kind", queued_at: undefined, state: "queued" },
+    ]);
+  });
+
+  test("labels say where each stands; only a waiting pi entry is editable", () => {
+    const [a, b, c] = promptQueue([
+      { id: "a", text: "x", state: "queued", kind: "followUp" },
+      { id: "b", text: "y", state: "steering", kind: "steer" },
+      { id: "c", text: "z", state: "queued" },
+    ]);
+    expect([a, b, c].map(queueLabel)).toEqual(["after this run", "entering the run", "in Claude's queue"]);
+    expect(queueLabel({ ...a, kind: "steer" })).toBe("steers at the next step");
+    expect([a, b, c].map(editable)).toEqual([true, false, false]);
   });
 });

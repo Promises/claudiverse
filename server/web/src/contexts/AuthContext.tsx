@@ -23,7 +23,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => localStorage.getItem("token")
   );
   const [scope, setScope] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  // Only a stored token has anything to load: without one there is no sign-in to ask about.
+  const [loading, setLoading] = useState(token !== null);
 
   useEffect(() => {
     if (token) {
@@ -38,8 +39,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setToken(null);
         })
         .finally(() => setLoading(false));
-    } else {
-      setLoading(false);
     }
   }, [token]);
 
@@ -79,6 +78,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 }
 
+// The hook belongs with its context; fast refresh reloading this file in full costs nothing.
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   const ctx = useContext(AuthContext);
   if (!ctx) throw new Error("useAuth must be used within AuthProvider");

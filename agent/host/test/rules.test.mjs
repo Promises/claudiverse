@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { timed, realRoots, listDirs, checkSpawn, checkResume, checkStopTitle, resolveInRoots, findTranscript, addRoot, removeRoot, defaultTitle, Refusal, MAX_DIRS,
          machineChoices, checkProfile, mcpConfigFor, isTrusted, trustKey, withTrust, setupDone, withSetupDone, spawnRuntime,
-         spawnChoices, spawnFlags, piRuntime, piFlags, piEnv } from "../lib/rules.mjs";
+         spawnChoices, spawnFlags, piRuntime, piFlags, piEnv, listSystemPrompts, MAX_SYSTEM_PROMPT_BYTES } from "../lib/rules.mjs";
 
 async function tree() {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cvha-")));
@@ -131,14 +131,16 @@ test("spawn: runtime pi only where offered; its writes inside the roots, default
 test("pi runtime: from the config's pi section, or none; a malformed one is an error", () => {
   assert.equal(piRuntime({}), null);
   const pi = piRuntime({ pi: { bin: "/x/pi", model: "remote-ollama/org/Qwen3.8-27B:q8_0", router_url: "http://ollama.test:11434", router_model: "qwen3:1.7b" } });
-  assert.deepEqual(pi, { bin: "/x/pi", model: "remote-ollama/org/Qwen3.8-27B:q8_0", routerUrl: "http://ollama.test:11434", routerModel: "qwen3:1.7b", fleet: "panic" });
+  assert.deepEqual(pi, { bin: "/x/pi", model: "remote-ollama/org/Qwen3.8-27B:q8_0", routerUrl: "http://ollama.test:11434", routerModel: "qwen3:1.7b", fleet: "panic",
+                        maxSeats: 1, models: [{ id: "remote-ollama/org/Qwen3.8-27B:q8_0", label: "remote-ollama/org/Qwen3.8-27B:q8_0" }],
+                        mcp: [], writes: [], systemPromptsDir: path.join(os.homedir(), ".config/claudiverse/pi/system-prompts") });
   for (const bad of [{ bin: "pi", model: "m" }, { bin: "/x/pi" }, { bin: "/x/pi", model: "m; rm -rf /" },
                      { bin: "/x/pi", model: "m", router_url: "ftp://x" }, { bin: "/x/pi", model: "m", fleet: "a b" }])
     assert.throws(() => piRuntime({ pi: bad }));
   assert.deepEqual(piFlags(pi, { writes: ["/a", "/b"] }),
     ["--runtime", "pi", "--origin", "spawn", "--fleet", "panic", "--model", "remote-ollama/org/Qwen3.8-27B:q8_0", "--write", "/a:/b"]);
-  assert.deepEqual(piEnv(pi), { CLAUDIVERSE_PI_ROUTER_URL: "http://ollama.test:11434", CLAUDIVERSE_PI_ROUTER_MODEL: "qwen3:1.7b" });
-  assert.deepEqual(piEnv(piRuntime({ pi: { bin: "/x/pi", model: "m" } })), {});
+  assert.deepEqual(piEnv(pi), { CLAUDIVERSE_PI_ROUTER_URL: "http://ollama.test:11434", CLAUDIVERSE_PI_ROUTER_MODEL: "qwen3:1.7b", CV_SPAWN_PI_MAX: "1" });
+  assert.deepEqual(piEnv(piRuntime({ pi: { bin: "/x/pi", model: "m" } })), { CV_SPAWN_PI_MAX: "1" });
 });
 
 test("default titles are made safe for tmux", async () => {
@@ -359,4 +361,139 @@ test("spawnRuntime: spawn_pooled makes plain seats pooled; pool_only implies it;
   assert.equal(spawnRuntime({ runtimes, spawn_runtime: "stock+mod" }).pooled, false);
   assert.equal(spawnRuntime({ runtimes, spawn_runtime: "stock+mod", spawn_pooled: true }).pooled, true);
   assert.equal(spawnRuntime({ runtimes, spawn_runtime: "pool" }).pooled, true);
+});
+
+// The M5's pi section since 2026-10-27: hosted GLM models to pick from.
+const GLM = { bin: "/x/pi", model: "zai/glm-5.3-flash", fleet: "glm", max_seats: 8,
+              models: [{ id: "zai/glm-5.3", label: "GLM-5.3" }, { id: "zai/glm-5.3-flash", label: "GLM-5.3 Flash" }, "remote-ollama/org/Qwen:q8_0"] };
+
+test("pi models: the default first, labels kept, a bare id is its own label; max_seats reaches cv-spawn", () => {
+  const pi = piRuntime({ pi: GLM });
+  assert.deepEqual(pi.models.map((m) => m.id), ["zai/glm-5.3-flash", "zai/glm-5.3", "remote-ollama/org/Qwen:q8_0"]);
+  assert.equal(pi.models[0].label, "GLM-5.3 Flash");
+  assert.equal(pi.models[2].label, "remote-ollama/org/Qwen:q8_0");
+  assert.equal(piEnv(pi).CV_SPAWN_PI_MAX, "8");
+  const routed = piRuntime({ pi: { ...GLM, router_url: "http://ollama.test:11434", router_model: "qwen3:1.7b" } });
+  assert.equal(piEnv(routed, "zai/glm-5.3").CLAUDIVERSE_PI_ROUTER_URL, undefined, "a hosted model keeps its thinking level");
+  assert.equal(piEnv(routed, "remote-ollama/org/Qwen:q8_0").CLAUDIVERSE_PI_ROUTER_URL, "http://ollama.test:11434", "the local model gets the router");
+  for (const bad of [{ ...GLM, models: "zai/x" }, { ...GLM, models: [{ id: "bad id" }] }, { ...GLM, models: [{ id: "a", label: "x".repeat(61) }] }, { ...GLM, max_seats: 0 }])
+    assert.throws(() => piRuntime({ pi: bad }));
+  const choices = spawnChoices(null, null, pi);
+  assert.deepEqual(choices.pi.models, pi.models);
+  assert.equal(choices.pi.default_model, "zai/glm-5.3-flash");
+  assert.ok(choices.pi.efforts.includes("high"));
+  assert.ok(choices.options.includes("effort"));
+  assert.equal(spawnChoices(null, null, true).pi, undefined, "no pi runtime given: no model list");
+});
+
+test("spawn: a pi seat may pick one of the machine's pi models and a thinking level; nothing else", async () => {
+  const t = await tree();
+  const app = path.join(t.root, "app");
+  const pi = piRuntime({ pi: GLM });
+  const s = await checkSpawn({ path: app, runtime: "pi", model: "zai/glm-5.3", effort: "high" }, t.roots, undefined, pi);
+  assert.equal(s.model, "zai/glm-5.3");
+  assert.equal(s.effort, "high");
+  assert.deepEqual(piFlags(pi, s), ["--runtime", "pi", "--origin", "spawn", "--fleet", "glm", "--model", "zai/glm-5.3", "--effort", "high", "--write", app]);
+  assert.deepEqual(piFlags(pi, await checkSpawn({ path: app, runtime: "pi" }, t.roots, undefined, pi)),
+    ["--runtime", "pi", "--origin", "spawn", "--fleet", "glm", "--model", "zai/glm-5.3-flash", "--write", app], "defaults: the default model, no level");
+  await refused(() => checkSpawn({ path: app, runtime: "pi", model: "zai/glm-6" }, t.roots, undefined, pi), "bad_request");
+  await refused(() => checkSpawn({ path: app, runtime: "pi", effort: "extreme" }, t.roots, undefined, pi), "bad_request");
+  await refused(() => checkSpawn({ path: app, effort: "high" }, t.roots, undefined, pi), "bad_request");
+});
+
+test("pi mcp and writes from the config: every pi seat gets them, after its own folder", async () => {
+  const pi = piRuntime({ pi: { ...GLM, mcp: ["/cfg/playwright.mcp.json"], writes: ["/home/me/Library/Caches/ms-playwright/b"] } });
+  assert.deepEqual(piFlags(pi, { writes: ["/w/tv"] }),
+    ["--runtime", "pi", "--origin", "spawn", "--fleet", "glm", "--model", "zai/glm-5.3-flash",
+     "--mcp", "/cfg/playwright.mcp.json", "--write", "/w/tv:/home/me/Library/Caches/ms-playwright/b"]);
+  for (const bad of [{ ...GLM, mcp: "x" }, { ...GLM, mcp: ["relative.json"] }, { ...GLM, writes: ["/a:b"] }])
+    assert.throws(() => piRuntime({ pi: bad }));
+});
+
+// --- pi system prompts --------------------------------------------------------------
+
+// A prompts folder: two good prompts, and one of everything that must be left out.
+function promptsFolder() {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cvha-prompts-")));
+  const dir = path.join(base, "system-prompts");
+  fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "reviewer.md"), "You review code.\n");
+  fs.writeFileSync(path.join(dir, "Plain_Writer-2.v1.md"), "You write plainly.\n");
+  fs.writeFileSync(path.join(dir, ".hidden.md"), "dotfile");
+  fs.writeFileSync(path.join(dir, "notes.txt"), "not markdown");
+  fs.writeFileSync(path.join(dir, "README"), "no extension");
+  fs.writeFileSync(path.join(dir, "bad name.md"), "a space in its name");
+  fs.writeFileSync(path.join(dir, `${"x".repeat(65)}.md`), "a name over 64");
+  fs.writeFileSync(path.join(dir, "empty.md"), "");
+  fs.writeFileSync(path.join(dir, "huge.md"), "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1));
+  fs.writeFileSync(path.join(dir, "edge.md"), "x".repeat(MAX_SYSTEM_PROMPT_BYTES));
+  fs.writeFileSync(path.join(dir, "sub", "nested.md"), "in a subfolder");
+  fs.mkdirSync(path.join(dir, "folder.md"));
+  fs.writeFileSync(path.join(base, "outside.md"), "outside the folder");
+  fs.symlinkSync(path.join(base, "outside.md"), path.join(dir, "escape.md"));
+  fs.symlinkSync(path.join(dir, "reviewer.md"), path.join(dir, "alias.md"));
+  fs.symlinkSync(path.join(dir, "gone.md"), path.join(dir, "dangling.md"));
+  return { base, dir };
+}
+
+test("system prompts: <name>.md files directly in the folder, sorted; everything else left out; no folder, none", async () => {
+  const { base, dir } = promptsFolder();
+  assert.deepEqual(await listSystemPrompts(dir), ["Plain_Writer-2.v1", "alias", "edge", "reviewer"]);
+  assert.deepEqual(await listSystemPrompts(path.join(base, "missing")), []);
+  assert.deepEqual(await listSystemPrompts(path.join(dir, "reviewer.md")), [], "a file where the folder should be");
+  // Read fresh each time: a prompt added or removed shows at the next call.
+  fs.writeFileSync(path.join(dir, "added.md"), "new");
+  fs.rmSync(path.join(dir, "edge.md"));
+  assert.deepEqual(await listSystemPrompts(dir), ["Plain_Writer-2.v1", "added", "alias", "reviewer"]);
+});
+
+test("pi system_prompts_dir: default under the agent's home, ~/ expanded, else absolute", () => {
+  assert.equal(piRuntime({ pi: GLM }, "/home/me").systemPromptsDir, "/home/me/.config/claudiverse/pi/system-prompts");
+  assert.equal(piRuntime({ pi: { ...GLM, system_prompts_dir: "~/prompts" } }, "/home/me").systemPromptsDir, "/home/me/prompts");
+  assert.equal(piRuntime({ pi: { ...GLM, system_prompts_dir: "/srv/prompts/" } }, "/home/me").systemPromptsDir, "/srv/prompts/");
+  for (const bad of ["prompts", "", 7, ["/a"]]) assert.throws(() => piRuntime({ pi: { ...GLM, system_prompts_dir: bad } }), /system_prompts_dir/);
+});
+
+test("spawn choices: a pi machine advertises its system prompts and the option", async () => {
+  const { dir } = promptsFolder();
+  const pi = piRuntime({ pi: { ...GLM, system_prompts_dir: dir } });
+  const choices = spawnChoices(null, null, pi, await listSystemPrompts(pi.systemPromptsDir));
+  assert.deepEqual(choices.pi.system_prompts, ["Plain_Writer-2.v1", "alias", "edge", "reviewer"]);
+  assert.ok(choices.options.includes("system_prompt"));
+  assert.deepEqual(spawnChoices(null, null, pi).pi.system_prompts, [], "none given: an empty list, still offered as an option");
+  assert.ok(!spawnChoices(null).options.includes("system_prompt"), "no pi: no system_prompt");
+});
+
+test("spawn: a pi seat may pick a system prompt the folder holds NOW; never another, never a Claude seat", async () => {
+  const t = await tree();
+  const app = path.join(t.root, "app");
+  const { dir } = promptsFolder();
+  const pi = piRuntime({ pi: { ...GLM, system_prompts_dir: dir } });
+  const s = await checkSpawn({ path: app, runtime: "pi", system_prompt: "reviewer" }, t.roots, undefined, pi);
+  assert.equal(s.systemPrompt, path.join(dir, "reviewer.md"));
+  assert.deepEqual(piFlags(pi, s),
+    ["--runtime", "pi", "--origin", "spawn", "--fleet", "glm", "--model", "zai/glm-5.3-flash", "--system-prompt-file", path.join(dir, "reviewer.md"), "--write", app]);
+  for (const none of [null, ""]) {
+    const d = await checkSpawn({ path: app, runtime: "pi", system_prompt: none }, t.roots, undefined, pi);
+    assert.equal(d.systemPrompt, null);
+    assert.ok(!piFlags(pi, d).includes("--system-prompt-file"), "none chosen: pi's own prompt");
+  }
+  // Every name left out of the list is refused, and the message names the choices.
+  for (const name of ["unknown", "huge", "empty", ".hidden", "escape", "dangling", "sub/nested", "../outside", "folder", "reviewer.md", 7, ["reviewer"]])
+    await assert.rejects(checkSpawn({ path: app, runtime: "pi", system_prompt: name }, t.roots, undefined, pi),
+      (e) => e instanceof Refusal && e.code === "bad_request" && e.message.includes("Plain_Writer-2.v1, alias, edge, reviewer"), String(name));
+  // Checked against the folder as it is now, not as it was at the start.
+  fs.writeFileSync(path.join(dir, "later.md"), "added while running");
+  assert.equal((await checkSpawn({ path: app, runtime: "pi", system_prompt: "later" }, t.roots, undefined, pi)).systemPrompt, path.join(dir, "later.md"));
+  fs.rmSync(path.join(dir, "reviewer.md"));
+  await refused(() => checkSpawn({ path: app, runtime: "pi", system_prompt: "reviewer" }, t.roots, undefined, pi), "bad_request");
+  // Only for runtime pi.
+  await assert.rejects(checkSpawn({ path: app, system_prompt: "later" }, t.roots, undefined, pi),
+    (e) => e instanceof Refusal && e.code === "bad_request" && /system_prompt is for runtime pi/.test(e.message));
+  await refused(() => checkSpawn({ path: app, runtime: "claude", system_prompt: "later" }, t.roots, undefined, pi), "bad_request");
+  // A machine with no prompts folder refuses any name; one with pi offered but no runtime (true) too.
+  const bare = piRuntime({ pi: { ...GLM, system_prompts_dir: path.join(dir, "missing") } });
+  await assert.rejects(checkSpawn({ path: app, runtime: "pi", system_prompt: "later" }, t.roots, undefined, bare),
+    (e) => e instanceof Refusal && e.code === "bad_request" && /\(none\)/.test(e.message));
+  await refused(() => checkSpawn({ path: app, runtime: "pi", system_prompt: "later" }, t.roots, undefined, true), "bad_request");
 });

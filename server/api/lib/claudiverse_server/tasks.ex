@@ -500,10 +500,12 @@ defmodule ClaudiverseServer.Tasks do
   def supersede(id, superseded_by, actor \\ nil) do
     with :ok <- require_actor(actor),
          %Task{} = task <- get(id) do
-      if is_nil(superseded_by) do
-        {:error, :superseded_by_required}
-      else
-        transition(task, "SUPERSEDED", actor, superseded_by: superseded_by)
+      cond do
+        is_nil(superseded_by) -> {:error, :superseded_by_required}
+        # SQLite names no foreign key, so Ecto cannot turn a missing
+        # replacement into a changeset error: checked here, or it is a 500.
+        is_nil(get(superseded_by)) -> {:error, :no_such_replacement}
+        true -> transition(task, "SUPERSEDED", actor, superseded_by: superseded_by)
       end
     else
       nil -> {:error, :no_such_task}

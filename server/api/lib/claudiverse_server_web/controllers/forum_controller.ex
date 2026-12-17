@@ -9,6 +9,8 @@ defmodule ClaudiverseServerWeb.ForumController do
   """
   use ClaudiverseServerWeb, :controller
 
+  require Logger
+
   alias ClaudiverseServer.{Forum, Sessions}
 
   # GET /api/forum/channels
@@ -451,9 +453,46 @@ defmodule ClaudiverseServerWeb.ForumController do
   end
 
   # GET /api/forum/handoffs  — list which roles have a current handoff.
-  def handoffs(conn, _params) do
-    handoffs = Forum.list_handoffs() |> Enum.map(&handoff_json/1)
+  # Optional (the web panel's handoff page): `q` keeps roles containing it,
+  # `limit` caps the count, `summary=1` sends size and first line instead of
+  # each body (3,600+ handoffs, whole bodies, is megabytes).
+  def handoffs(conn, params) do
+    opts = [q: params["q"], limit: parse_int(params["limit"])]
+    summary? = params["summary"] in ["1", "true"]
+    handoffs = Forum.list_handoffs(opts) |> Enum.map(if summary?, do: &handoff_summary_json/1, else: &handoff_json/1)
     json(conn, %{handoffs: handoffs})
+  end
+
+  # PUT /api/forum/handoff/:role  %{"body" => text, "if_version" => n}
+  # The operator's editor (the web panel). App or super token only: unlike
+  # handoff/set, it writes ANY role's handoff. With `if_version` it writes only
+  # over that version (0 = none yet): a seat that saved its own handoff while
+  # the operator edited gets 409 and the current one, never a silent overwrite.
+  def handoff_update(conn, %{"role" => role} = params) do
+    cond do
+      not ClaudiverseServer.Accounts.app_powers?(conn.assigns[:token_context]) ->
+        conn |> put_status(:forbidden) |> json(%{error: "editing a handoff is app-only"})
+
+      blank?(params["body"]) ->
+        conn |> put_status(:bad_request) |> json(%{error: "missing body"})
+
+      true ->
+        opts = if is_integer(params["if_version"]), do: [if_version: params["if_version"]], else: []
+
+        case Forum.set_handoff(role, params["body"], opts) do
+          {:ok, handoff} ->
+            Logger.info("[forum] handoff #{handoff.role} edited from the app (v#{handoff.version})")
+            json(conn, %{ok: true, handoff: handoff_json(handoff)})
+
+          {:error, {:conflict, current}} ->
+            conn
+            |> put_status(:conflict)
+            |> json(%{error: "the handoff changed while you edited it", handoff: current && handoff_json(current)})
+
+          {:error, changeset} ->
+            conn |> put_status(:unprocessable_entity) |> json(%{error: errors(changeset)})
+        end
+    end
   end
 
   # --- helpers ---------------------------------------------------------------
@@ -508,6 +547,11 @@ defmodule ClaudiverseServerWeb.ForumController do
       updated_at: h.updated_at,
       inserted_at: h.inserted_at
     }
+  end
+
+  defp handoff_summary_json(h) do
+    first = h.body |> String.split("\n", parts: 2) |> hd() |> String.slice(0, 160)
+    %{role: h.role, version: h.version, updated_at: h.updated_at, size: byte_size(h.body), first_line: first}
   end
 
   defp handoff_version_json(v) do

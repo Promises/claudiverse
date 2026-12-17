@@ -683,6 +683,9 @@ Purpose: the server-managed pool of Anthropic subscription accounts with failove
 | Column | Type | Null / default |
 |---|---|---|
 | `label` | string | not null |
+| `kind` | string | not null, default `"oauth"`. `oauth` (a subscription login) or `api_key` (a Console key billed per token, held in `access_token`) |
+| `ahead_until` | utc_datetime | null. API keys only: leased by priority among the subscriptions until then |
+| `billing` | string | not null, default `"credit"`. API keys only: `free` (monthly allowance; leased by priority among the subscriptions) or `credit` (prepaid; leased after them all) |
 | `account_email` | string | null |
 | `account_uuid` | string | null. The account's stable id, from the token response; what re-authorization checks a login against |
 | `access_token`, `refresh_token` | binary | null (stored encrypted) |

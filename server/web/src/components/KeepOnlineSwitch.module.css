@@ -1,0 +1,33 @@
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--ok-bg, #12301c);
+  color: var(--ok-fg, #6ee7a0);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.button {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--surface-hover);
+}
+
+.error {
+  color: var(--err-fg);
+}

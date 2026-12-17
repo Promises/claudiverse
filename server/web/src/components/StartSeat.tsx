@@ -6,6 +6,8 @@ import {
   folderChoices,
   formProblem,
   modesFor,
+  piChoices,
+  PI_DEFAULT_EFFORT,
   spawnRequest,
   type StartSeatForm,
 } from "../lib/startSeat";
@@ -35,7 +37,9 @@ interface Props {
  * permission mode (auto by default), the model (the machine's Claude Code
  * chooses by default) and whether it uses the server's account pool (on by
  * default). Model and pooling are offered only where the machine's agent can
- * apply them.
+ * apply them. Where the machine has pi (agent 0.19), a pi seat instead: one of
+ * its pi models (GLM-5.3 Flash on the M5) at a thinking level, writing only in
+ * its folder.
  */
 export default function StartSeat({ hosts, initialHost, onClose, onStarted }: Props) {
   const online = hosts.filter((h) => h.online);
@@ -72,7 +76,9 @@ export default function StartSeat({ hosts, initialHost, onClose, onStarted }: Pr
   const mode = modes.some((m) => m.id === form.mode) ? form.mode : modes[0].id;
   const offers = host?.spawn?.options ?? [];
   const poolOnly = host?.spawn?.pool_only === true;
-  const current: StartSeatForm = { ...form, path, title, mode };
+  const pi = piChoices(host);
+  const isPi = form.runtime === "pi" && pi !== null;
+  const current: StartSeatForm = { ...form, path, title, mode, runtime: isPi ? "pi" : "claude" };
   const problem = host ? formProblem(current) : null;
 
   async function submit(e: FormEvent) {
@@ -121,6 +127,21 @@ export default function StartSeat({ hosts, initialHost, onClose, onStarted }: Pr
           </select>
         </label>
 
+        {pi && (
+          <label className={styles.field} htmlFor="start-kind">
+            <span className={styles.label}>Kind</span>
+            <select
+              id="start-kind"
+              className={styles.input}
+              value={isPi ? "pi" : "claude"}
+              onChange={(e) => setForm({ ...form, runtime: e.target.value === "pi" ? "pi" : "claude" })}
+            >
+              <option value="claude">Claude Code</option>
+              <option value="pi">pi</option>
+            </select>
+          </label>
+        )}
+
         <label className={styles.field} htmlFor="start-folder">
           <span className={styles.label}>Folder</span>
           <select
@@ -154,47 +175,92 @@ export default function StartSeat({ hosts, initialHost, onClose, onStarted }: Pr
           />
         </label>
 
-        <label className={styles.field} htmlFor="start-mode">
-          <span className={styles.label}>Permission mode</span>
-          <select id="start-mode" className={styles.input} value={mode} onChange={(e) => setForm({ ...form, mode: e.target.value })}>
-            {modes.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        {isPi && pi ? (
+          <>
+            <label className={styles.field} htmlFor="start-pi-model">
+              <span className={styles.label}>Model</span>
+              <select
+                id="start-pi-model"
+                className={styles.input}
+                value={form.piModel || pi.default_model || pi.models[0].id}
+                onChange={(e) => setForm({ ...form, piModel: e.target.value })}
+              >
+                {pi.models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-        <label className={styles.field} htmlFor="start-model">
-          <span className={styles.label}>Model</span>
-          <select
-            id="start-model"
-            className={styles.input}
-            value={offers.includes("model") ? form.model : ""}
-            onChange={(e) => setForm({ ...form, model: e.target.value })}
-            disabled={!offers.includes("model")}
-          >
-            {modelOptions(models, host?.spawn?.version).map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            <label className={styles.field} htmlFor="start-effort">
+              <span className={styles.label}>Thinking</span>
+              <select
+                id="start-effort"
+                className={styles.input}
+                value={form.effort ?? PI_DEFAULT_EFFORT}
+                onChange={(e) => setForm({ ...form, effort: e.target.value })}
+                disabled={!offers.includes("effort")}
+              >
+                {pi.efforts.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        ) : (
+          <>
+            <label className={styles.field} htmlFor="start-mode">
+              <span className={styles.label}>Permission mode</span>
+              <select id="start-mode" className={styles.input} value={mode} onChange={(e) => setForm({ ...form, mode: e.target.value })}>
+                {modes.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-        <label className={styles.check} htmlFor="start-pooled">
-          <input
-            id="start-pooled"
-            type="checkbox"
-            checked={poolOnly || (offers.includes("pooled") ? form.pooled : host?.spawn?.pooled === true)}
-            onChange={(e) => setForm({ ...form, pooled: e.target.checked })}
-            disabled={poolOnly || !offers.includes("pooled")}
-          />
-          <span>Use the server's account pool</span>
-        </label>
+            <label className={styles.field} htmlFor="start-model">
+              <span className={styles.label}>Model</span>
+              <select
+                id="start-model"
+                className={styles.input}
+                value={offers.includes("model") ? form.model : ""}
+                onChange={(e) => setForm({ ...form, model: e.target.value })}
+                disabled={!offers.includes("model")}
+              >
+                {modelOptions(models, host?.spawn?.version).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className={styles.check} htmlFor="start-pooled">
+              <input
+                id="start-pooled"
+                type="checkbox"
+                checked={poolOnly || (offers.includes("pooled") ? form.pooled : host?.spawn?.pooled === true)}
+                onChange={(e) => setForm({ ...form, pooled: e.target.checked })}
+                disabled={poolOnly || !offers.includes("pooled")}
+              />
+              <span>Use the server's account pool</span>
+            </label>
+          </>
+        )}
       </div>
 
-      {poolOnly && <p className={styles.hint}>{hostName} has no Claude login of its own, so its seats always use the pool.</p>}
+      {isPi && (
+        <p className={styles.hint}>
+          A pi seat has no permission modes: it writes only in its folder, and uses no Anthropic account. pi uses the
+          nearest thinking level the model has.
+        </p>
+      )}
+      {!isPi && poolOnly && <p className={styles.hint}>{hostName} has no Claude login of its own, so its seats always use the pool.</p>}
       {host && !host.spawn && (
         <p className={styles.hint}>
           {hostName}'s host agent is older than this form: the model and the pool are its own defaults. Run the installer

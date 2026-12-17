@@ -1,0 +1,50 @@
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--err-bg);
+  color: var(--err-fg);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.start,
+.cancel,
+.off {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.start:hover,
+.cancel:hover,
+.off:hover {
+  background: var(--surface-hover);
+}
+
+.arm {
+  padding: 4px 10px;
+  border: 1px solid var(--danger);
+  border-radius: 4px;
+  background: var(--danger);
+  color: #fff;
+  cursor: pointer;
+}
+
+.arm:hover {
+  background: var(--danger-hover);
+}
+
+.error {
+  color: var(--err-fg);
+}

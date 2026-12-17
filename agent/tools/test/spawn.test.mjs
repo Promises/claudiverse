@@ -2,7 +2,7 @@
 // actually told to run. No real tmux or claude is started.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn as spawnChild, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,7 +51,9 @@ function spawn(args, extraEnv = {}, prepare = () => {}) {
     // working folder in the seat's Claude config (cv-trust.mjs), which must
     // never be the real one's.
     env: { ...process.env, PATH: `${s.dir}:${process.env.PATH}`, HOME: s.dir, CLAUDE_CONFIG_DIR: "", CV_SPAWN_CONFIG_DIR: "",
-           CV_SPAWN_POOLED: "", CV_SPAWN_POOL_ONLY: "", CV_SPAWN_OAUTH_TOKEN_FILE: "", ...extraEnv },
+           CV_SPAWN_POOLED: "", CV_SPAWN_POOL_ONLY: "", CV_SPAWN_OAUTH_TOKEN_FILE: "",
+           // Never this machine's own relay or host agent config.
+           CV_SPAWN_RELAY_PORT: "", CV_SPAWN_NO_RELAY: "", CLAUDIVERSE_HOST_AGENT_CONFIG: "", ...extraEnv },
     encoding: "utf8",
   });
   const sent = fs.existsSync(s.log) ? fs.readFileSync(s.log, "utf8").split("\n").filter((l) => l.startsWith("send-keys") && !l.includes("CV")) : [];
@@ -72,6 +74,20 @@ test("--pool-only logs the seat in with the pool placeholder and routes it throu
   // The pool headers carry the seat token: in the env file, not on the typed line.
   assert.match(r.env, /^export ANTHROPIC_CUSTOM_HEADERS=.*X-Claudiverse-Pool: 1/m);
   assert.doesNotMatch(r.launch, /X-Claudiverse-Token|ANTHROPIC_CUSTOM_HEADERS/);
+});
+
+test("a GLM model always launches with its [1m] id; DeepSeek and Claude ids are left as given", () => {
+  // Operator 2026-11-26: "fix it so its always [1m]".
+  const model = (m) => {
+    const r = spawn(["--pool-only", "--model", m]);
+    assert.equal(r.status, 0, r.stderr);
+    return (r.launch.match(/--model (\S+)/) || [])[1];
+  };
+  assert.equal(model("glm-5.3"), "glm-5.3\\[1m\\]");
+  assert.equal(model("glm-5.3-flash"), "glm-5.3-flash\\[1m\\]");
+  assert.equal(model("glm-5.3[1m]"), "glm-5.3\\[1m\\]", "never doubled");
+  assert.equal(model("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+  assert.equal(model("claude-opus-5-5"), "claude-opus-5-5");
 });
 
 test("--pooled alone keeps the machine's own login", () => {
@@ -130,4 +146,114 @@ test("no secret is typed into the pane: the seat token is in a 0600 env file the
   assert.match(r.env, /^export CLAUDIVERSE_TOKEN=tok$/m);
   assert.equal(r.envMode, "600");
   assert.match(r.launch, /&& \( \. \S+cv-env-\w+ && rm -f \S+cv-env-\w+ && CLAUDIVERSE_TITLE=t1 .* exec \S+claude /);
+});
+
+// --- the local relay ---------------------------------------------------------------
+
+// A stand-in relay in its own process (spawnSync blocks this one's event loop):
+// answers /_relay with `body`. Resolves to its port.
+const relays = [];
+after(() => relays.forEach((p) => p.kill()));
+function fakeRelay(body = "pool") {
+  const p = spawnChild(process.execPath, ["-e", `
+    const s = require("http").createServer((q, r) => { r.end(q.url === "/_relay" ? ${JSON.stringify(body)} : "?"); });
+    s.listen(0, "127.0.0.1", () => console.log(s.address().port));`]);
+  relays.push(p);
+  return new Promise((resolve) => p.stdout.once("data", (d) => resolve(String(d).trim())));
+}
+// A port nothing listens on.
+async function deadPort() {
+  const p = await fakeRelay();
+  relays.at(-1).kill();
+  await new Promise((r) => relays.at(-1).once("exit", r));
+  return p;
+}
+const RELAY_URL = (port) => new RegExp(`ANTHROPIC_BASE_URL=http://127\\.0\\.0\\.1:${port}/seat/t1 `);
+const SERVER_URL = /ANTHROPIC_BASE_URL=http:\/\/srv:4000\/proxy\/seat\/t1 /;
+
+test("a pooled seat goes through the local relay when it answers, with the same pool headers", async () => {
+  const port = await fakeRelay();
+  for (const flag of ["--pooled", "--pool-only"]) {
+    const r = spawn([flag, "--fleet", "lorem-fleet", "--glm-provider", "zai"], { CV_SPAWN_RELAY_PORT: port });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.launch, RELAY_URL(port), flag);
+    assert.match(r.env, /^export ANTHROPIC_CUSTOM_HEADERS=.*X-Claudiverse-Token: tok.*X-Claudiverse-Pool: 1.*X-Claudiverse-Observe: off.*X-Claudiverse-Glm-Provider: zai.*X-Claudiverse-Fleet: lorem-fleet/m);
+  }
+});
+
+test("the relay port is read from the host agent's config when no CV_SPAWN_RELAY_PORT is given", async () => {
+  const port = await fakeRelay("direct");
+  const r = spawn(["--pooled"], {}, (dir) => {
+    fs.mkdirSync(path.join(dir, ".config/claudiverse"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".config/claudiverse/host-agent.json"), JSON.stringify({ relay_port: Number(port), host_token: "HOST-SECRET" }));
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.launch, RELAY_URL(port), "a relay answering direct (server away) is the point of it");
+  assert.doesNotMatch(r.launch + r.env + r.stderr, /HOST-SECRET/);
+});
+
+test("no relay answering, CV_SPAWN_NO_RELAY=1, a stranger on the port, or a title the relay refuses: the server's proxy as before", async () => {
+  const dead = await deadPort();
+  assert.match(spawn(["--pooled"], { CV_SPAWN_RELAY_PORT: dead }).launch, SERVER_URL);
+  const port = await fakeRelay();
+  assert.match(spawn(["--pooled"], { CV_SPAWN_RELAY_PORT: port, CV_SPAWN_NO_RELAY: "1" }).launch, SERVER_URL);
+  const stranger = await fakeRelay("hello");
+  assert.match(spawn(["--pooled"], { CV_SPAWN_RELAY_PORT: stranger }).launch, SERVER_URL);
+  assert.match(spawn(["--pooled", "--title", "a b"], { CV_SPAWN_RELAY_PORT: port }).launch, /ANTHROPIC_BASE_URL=http:\/\/srv:4000\/proxy\/seat\/a\\ b /);
+});
+
+test("a seat that is not pooled never gets the relay", async () => {
+  const port = await fakeRelay();
+  const r = spawn([], { CV_SPAWN_RELAY_PORT: port });
+  assert.doesNotMatch(r.launch, /ANTHROPIC_BASE_URL/);
+});
+
+// --- pi: --system-prompt-file ------------------------------------------------------
+
+// A prompt file whose path and contents hold everything a shell would act on.
+const NASTY_TEXT = `You are "Reviewer" — it's $HOME, \`whoami\`, $(id), [brackets] *glob* ~tilde; a\\b\n\nsecond line\n`;
+function nastyPrompt() {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cvspawn-sp-")));
+  scratch.push(dir);
+  const sub = path.join(dir, `it's "$HOME" \`x\` [1m] *`);
+  fs.mkdirSync(sub);
+  const file = path.join(sub, "re viewer [v2].md");
+  fs.writeFileSync(file, NASTY_TEXT);
+  return { dir, file };
+}
+const shq = (s) => spawnSync("bash", ["-c", 'printf %q "$1"', "_", s], { encoding: "utf8" }).stdout;
+const PI_ENV = { CV_SPAWN_PI_MAX: "1000", CLAUDIVERSE_PI_BIN: "", CLAUDIVERSE_PI_ROUTER_URL: "", CLAUDIVERSE_PI_ROUTER_MODEL: "" };
+const hasSandbox = spawnSync("sh", ["-c", "command -v sandbox-exec"]).status === 0;
+
+test("pi --system-prompt-file: pi gets --system-prompt with the file's absolute path, quoted; the seat's env names it", { skip: !hasSandbox && "no sandbox-exec here" }, () => {
+  const { file } = nastyPrompt();
+  const r = spawn(["--runtime", "pi", "--system-prompt-file", file], PI_ENV);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.launch.includes(` --system-prompt ${shq(file)}`), r.launch);
+  assert.ok(r.launch.includes(`CLAUDIVERSE_PI_SYSTEM_PROMPT_FILE=${shq(file)} `), r.launch);
+  // The path, never the contents: nothing long on the typed line.
+  assert.ok(!r.launch.includes("second line"));
+});
+
+test("pi without --system-prompt-file: no --system-prompt, as before", { skip: !hasSandbox && "no sandbox-exec here" }, () => {
+  const r = spawn(["--runtime", "pi"], PI_ENV);
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.launch, /--system-prompt|CLAUDIVERSE_PI_SYSTEM_PROMPT_FILE/);
+  assert.match(r.launch, /exec sandbox-exec -f /);
+});
+
+test("--system-prompt-file: refused for a Claude seat, and when it is missing, empty or a folder", { skip: !hasSandbox && "no sandbox-exec here" }, () => {
+  const { dir, file } = nastyPrompt();
+  const claude = spawn(["--system-prompt-file", file]);
+  assert.equal(claude.status, 2);
+  assert.match(claude.stderr, /--system-prompt-file is for --runtime pi/);
+  assert.equal(claude.launch, "");
+  const empty = path.join(dir, "empty.md");
+  fs.writeFileSync(empty, "");
+  for (const bad of [path.join(dir, "missing.md"), empty, dir]) {
+    const r = spawn(["--runtime", "pi", "--system-prompt-file", bad], PI_ENV);
+    assert.equal(r.status, 2, bad);
+    assert.match(r.stderr, /--system-prompt-file is not a readable, non-empty file/);
+    assert.equal(r.launch, "", "nothing was sent to a session");
+  }
 });

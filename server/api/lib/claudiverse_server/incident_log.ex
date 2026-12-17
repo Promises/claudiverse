@@ -33,6 +33,8 @@ defmodule ClaudiverseServer.IncidentLog do
   @handler_id "claudiverse-incident-log"
   @message_cap 300
 
+  @client_closed :incident_log_client_closed
+
   def attach do
     :telemetry.attach_many(
       @handler_id,
@@ -51,9 +53,18 @@ defmodule ClaudiverseServer.IncidentLog do
     end
   end
 
+  # Not incidents, though they are 5xx:
+  # - the standby copy's 503 on /api/health/active (blue/green): its designed
+  #   answer to the proxy's check, once a second (86,400 a day were recorded);
+  # - a response the client closed mid-transfer (Bandit.TransportError
+  #   "closed", e.g. an app dropping a file download): the exception handler
+  #   below marks the request, and its 500 here is skipped too.
+  defp expected?(conn),
+    do: (conn.status == 503 and conn.request_path == "/api/health/active") or Process.get(@client_closed) == true
+
   @doc false
   def handle_event([:phoenix, :endpoint, :stop], _measurements, %{conn: conn}, _config) do
-    if conn.status && conn.status >= 500 do
+    if conn.status && conn.status >= 500 && !expected?(conn) do
       record(%{
         kind: "response",
         status: conn.status,
@@ -69,6 +80,18 @@ defmodule ClaudiverseServer.IncidentLog do
   def handle_event([:phoenix, :router_dispatch, :exception], _measurements, meta, _config) do
     {mod, msg} = describe(meta[:reason])
 
+    if client_closed?(meta[:reason]) do
+      Process.put(@client_closed, true)
+    else
+      record_exception(meta, mod, msg)
+    end
+  rescue
+    _ -> :ok
+  end
+
+  def handle_event(_, _, _, _), do: :ok
+
+  defp record_exception(meta, mod, msg) do
     record(%{
       kind: "exception",
       method: meta[:conn] && meta.conn.method,
@@ -77,11 +100,12 @@ defmodule ClaudiverseServer.IncidentLog do
       message: msg,
       request_id: meta[:conn] && request_id(meta.conn)
     })
-  rescue
-    _ -> :ok
   end
 
-  def handle_event(_, _, _, _), do: :ok
+  # The client went away while the response was being written.
+  defp client_closed?(%Plug.Conn.WrapperError{reason: reason}), do: client_closed?(reason)
+  defp client_closed?(%{__struct__: Bandit.TransportError, error: :closed}), do: true
+  defp client_closed?(_), do: false
 
   @doc "Append one incident. Returns :ok whatever happens."
   def record(fields) do

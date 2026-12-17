@@ -149,21 +149,33 @@ const SET_FRESH = new Set(["CLAUDIVERSE_TITLE", "CLAUDIVERSE_ORIGIN", "CLAUDIVER
   "DISABLE_AUTOUPDATER", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"]);
 const CARRIED = /^(CLAUDE_CODE_|CLAUDIVERSE_)/;
 const POOL_URL = /\/proxy\/seat\//;
+// A pooled seat cv-spawn pointed at this machine's relay (relay.mjs /seat/<title>):
+// pooled as one on the server's proxy is. It comes back --pooled, and cv-spawn
+// puts it on the relay again while the relay answers.
+const SEAT_RELAY_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d+\/seat\/[A-Za-z0-9._-]{1,64}\/?$/;
+// This machine's relay (relay.mjs): a plain `claude` that ran on the pool
+// through it. MEASURED 2026-11-05: LyseInvoices-0f50 had run so; a restart
+// dropped the URL as "not the server's pool", and it came back on
+// ~/.claude's own (lapsed) login, asking for /login.
+const RELAY_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/;
 
 // A claude process's environment (["NAME=value", …]), read for a rebuild:
 // { pooled, poolOnly, configDir, oauthToken, carry: {NAME: value}, envNames:
 // [names the new seat gets], dropped: [what and why] }.
 export function readClaudeEnv(envList) {
   const env = Object.fromEntries(envList.map((e) => [e.slice(0, e.indexOf("=")), e.slice(e.indexOf("=") + 1)]));
-  const pooled = POOL_URL.test(env.ANTHROPIC_BASE_URL || "");
+  const relayed = RELAY_URL.test(env.ANTHROPIC_BASE_URL || "");
+  const pooled = POOL_URL.test(env.ANTHROPIC_BASE_URL || "") || SEAT_RELAY_URL.test(env.ANTHROPIC_BASE_URL || "") || relayed;
   const poolOnly = env.CLAUDE_CODE_OAUTH_TOKEN === "cv-pool";
   const carry = {};
   for (const [k, v] of Object.entries(env)) if (CARRIED.test(k) && !SET_FRESH.has(k)) carry[k] = v;
   const dropped = [];
   if (env.ANTHROPIC_BASE_URL && !pooled) dropped.push("ANTHROPIC_BASE_URL (not the server's pool; the agent never sets another endpoint)");
+  if (relayed) dropped.push("ANTHROPIC_BASE_URL (this machine's relay; it comes back on the server's pool directly)");
   return {
     pooled: pooled || poolOnly,
     poolOnly,
+    relayed,
     configDir: env.CLAUDE_CONFIG_DIR || null,
     oauthToken: !poolOnly && env.CLAUDE_CODE_OAUTH_TOKEN ? env.CLAUDE_CODE_OAUTH_TOKEN : null,
     carry,
@@ -180,20 +192,33 @@ export function readClaudeEnv(envList) {
 // when it holds the very token the process had. Returns { mode, extra (cv-spawn
 // arguments after --title/--mode/--resume), argvNames, envNames, carried,
 // dropped } (names, never values, but in extra).
-export function rebuildArgs(cl, ce, { live = null, fleet = null, tokenFile = null } = {}) {
+// `origin`: what the seat registers as (cv-spawn --origin). A restart makes
+// it "spawn"; a reboot's reopen keeps the one it had (lib/reboot.mjs), so a
+// plain seat keeps a plain seat's access and a profile's seat its profile.
+export function rebuildArgs(cl, ce, { live = null, fleet = null, tokenFile = null, loginFile = null, poolDefault = false, origin = "spawn" } = {}) {
   const dropped = [...cl.dropped, ...ce.dropped];
-  const mode = live || cl.mode || "default";
+  // No mode heard and none on its command line: auto, as every seat this
+  // agent starts (operator 2026-11-06: "default should be auto").
+  const mode = live || cl.mode || "auto";
   if (cl.mode && mode !== cl.mode) dropped.push(`--permission-mode ${cl.mode} (it comes back in ${mode}, the mode it is in now)`);
   // CLAUDE_CONFIG_DIR is set again only when it was set: set even to the
   // default folder it moves Claude Code's own settings (.claude.json) into it,
   // and the seat comes back at first-run setup (measured, 2.1.296).
-  const extra = ["--origin", "spawn", ...(ce.configDir ? ["--config-dir", ce.configDir] : []), ...(fleet ? ["--fleet", fleet] : [])];
+  const extra = ["--origin", origin, ...(ce.configDir ? ["--config-dir", ce.configDir] : []), ...(fleet ? ["--fleet", fleet] : [])];
   if (cl.model) extra.push("--model", cl.model);
   if (cl.effort) extra.push("--effort", cl.effort);
   for (const f of cl.mcp) extra.push("--mcp", f);
+  // A seat with no login of its own, on a machine whose seats run on the pool
+  // (spawn_pooled), or one that ran through the relay: it comes back the way
+  // the agent starts a seat, pooled with the agent's login (`loginFile`).
+  const toPool = !ce.poolOnly && !ce.oauthToken && !ce.configDir && loginFile && (ce.relayed || (poolDefault && !ce.pooled));
   if (ce.poolOnly) extra.push("--pool-only");
-  else if (ce.pooled) extra.push("--pooled");
+  else if (ce.pooled || toPool) extra.push("--pooled");
   if (ce.oauthToken && tokenFile) extra.push("--oauth-token-file", tokenFile);
+  // A relayed seat with no login of its own gets the agent's (`loginFile`, the
+  // runtime's oauth_token_file), as a seat the agent spawns does: never again
+  // ~/.claude's own, which may have lapsed.
+  else if (toPool) extra.push("--oauth-token-file", loginFile);
   else if (ce.oauthToken) dropped.push("CLAUDE_CODE_OAUTH_TOKEN (a login token in its environment, in no file this agent knows; it comes back with its config dir's own login)");
   for (const arg of cl.carry) extra.push("--claude-arg", arg);
   for (const n of ce.envNames) extra.push("--carry-env", n);
@@ -201,8 +226,8 @@ export function rebuildArgs(cl, ce, { live = null, fleet = null, tokenFile = nul
     mode,
     extra,
     argvNames: ["--permission-mode", ...cl.argvNames, "--resume"],
-    envNames: [...(ce.configDir ? ["CLAUDE_CONFIG_DIR"] : []), ...(ce.pooled ? ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"] : []),
-      ...(ce.poolOnly || (ce.oauthToken && tokenFile) ? ["CLAUDE_CODE_OAUTH_TOKEN"] : []), ...ce.envNames],
+    envNames: [...(ce.configDir ? ["CLAUDE_CONFIG_DIR"] : []), ...(ce.pooled || toPool ? ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"] : []),
+      ...(ce.poolOnly || (ce.oauthToken && tokenFile) || toPool ? ["CLAUDE_CODE_OAUTH_TOKEN"] : []), ...ce.envNames],
     carried: [...cl.argvNames, ...ce.envNames],
     dropped,
   };
@@ -223,6 +248,14 @@ export function capProblem(alive, replacing, max, taking = 0) {
   if (others + taking < max) return null;
   return `would exceed max_seats (${max}): this machine already runs ${others} app-started seats` +
     (taking ? `, and the ${taking} restarted before it in this batch would take ${taking === 1 ? "a place" : "places"}` : "");
+}
+
+// Why a start must wait, or null: at most one new seat per `minS` seconds
+// (the last at `last`, ms). `paced` false is a start that adds no seat: a
+// restart replaces one, and a reboot's reopen brings back what ran before
+// (operator 2026-11-10: "ignoring the 1 seat every 10 seconds").
+export function paceProblem({ paced = true, last = 0, now, minS }) {
+  return paced && now - last < minS * 1000 ? `at most one spawn per ${minS} s` : null;
 }
 
 const sh = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, "'\\''")}'`);

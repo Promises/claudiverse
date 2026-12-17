@@ -99,6 +99,18 @@ defmodule ClaudiverseServer.Hosts do
     :ok
   end
 
+  @doc """
+  Change what host `name`'s agent reported (its registry value) with `fun`.
+  Only from the agent's own channel process, which owns the entry (a push
+  after the join: the safe reboot's state, HostChannel).
+  """
+  def update_meta(user_id, name, fun) do
+    case Registry.update_value(@registry, {user_id, name}, fun) do
+      :error -> :error
+      _ -> :ok
+    end
+  end
+
   @doc "The machines the user's agents have joined as: %{name => last_seen_at}."
   def machines(user_id) do
     from(m in Machine, where: m.user_id == ^user_id, select: {m.name, m.last_seen_at}) |> Repo.all() |> Map.new()

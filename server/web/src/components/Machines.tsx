@@ -1,10 +1,14 @@
 import type { Host } from "../api/hosts";
+import type { OperatorEvent } from "../hooks/useOperatorEvents";
 import { relativeTime } from "../lib/relativeTime";
+import MachineReboot from "./MachineReboot";
 import styles from "./Machines.module.css";
 
 interface Props {
   hosts: Host[];
   onStart: (host: string) => void;
+  /** Finished "host_reopen" events by reopen_id, for each machine's Reopen seats. */
+  reopens?: Record<string, OperatorEvent>;
 }
 
 /** What a machine is doing, in a few words: online, or when it was last seen. */
@@ -15,9 +19,10 @@ function machineStatus(h: Host): string {
 
 /**
  * The machines that run seats: online, or when each was last seen, and how
- * many seats run there. An online one can start a seat from here.
+ * many seats run there. An online one can start a seat from here, and be
+ * prepared for a reboot, or have its seats reopened after one (MachineReboot).
  */
-export default function Machines({ hosts, onStart }: Props) {
+export default function Machines({ hosts, onStart, reopens = {} }: Props) {
   if (hosts.length === 0) return null;
   return (
     <section className={styles.panel} aria-label="Machines">
@@ -36,6 +41,7 @@ export default function Machines({ hosts, onStart }: Props) {
                 Start a seat
               </button>
             )}
+            <MachineReboot host={h} reopens={reopens} />
           </li>
         ))}
       </ul>

@@ -40,6 +40,8 @@
 #   --resume ID    resume Claude Code conversation ID (a session uuid) instead of
 #                  starting a new one. Run it in the conversation's ORIGINAL
 #                  working_dir: Claude Code keeps transcripts per project folder.
+#                  A pi seat resumes its pi session the same way (pi --session ID;
+#                  pi, too, keeps sessions per working_dir).
 #   --origin O     how the seat was started: spawn (default) | runner | manual | profile.
 #                  Runner seats may not request a human (cv_request_human).
 #   --profile ID   the seat profile this seat is started from (a host agent's
@@ -58,13 +60,19 @@
 #                  keeps its own login (feature flags, so mods load); the proxy
 #                  replaces it on model calls (X-Claudiverse-Pool) and does not
 #                  record them (X-Claudiverse-Observe: off; the seat mirrors
-#                  itself). A pooled seat's model calls stop while the server
-#                  is down.
+#                  itself). Through this machine's local relay when it runs
+#                  (see "The local relay" below): then its Claude model calls
+#                  go on while the server is down; without it they stop.
 #   --pool-only    for a machine with NO Claude Code login of its own: the seat
 #                  logs in with the pool's placeholder (CLAUDE_CODE_OAUTH_TOKEN=
 #                  cv-pool, which the proxy swaps for a pool account), and is
 #                  --pooled. Nothing about it works while the server is down.
 #                  The mod loads all the same (measured on stock 2.1.296).
+#   --glm-provider P
+#                  with --pooled/--pool-only: the proxy serves this seat's GLM
+#                  and DeepSeek requests from provider P only (vibe, mistral,
+#                  opencode-go, zai) or the one credential labelled P, and
+#                  refuses rather than moving it to another provider.
 #   --oauth-token-file F
 #                  the seat logs in with the long-lived token in F (`claude
 #                  setup-token`), as CLAUDE_CODE_OAUTH_TOKEN, instead of the
@@ -76,7 +84,12 @@
 #                  mods/claudiverse-pi-seat, on a local model: the panic seat
 #                  for when no Anthropic account is left. It takes --title,
 #                  --model, --prompt/--prompt-file, --fleet, --origin, --host,
-#                  --token, --url, --write, --bin (the pi binary; default
+#                  --token, --url, --write, --system-prompt-file, --resume, --effort (pi's
+#                  thinking level: off|minimal|low|medium|high|xhigh|max, which
+#                  pi clamps to what the model has; default off), --mcp (an
+#                  mcp.json the pi-seat registers itself, as
+#                  CLAUDIVERSE_PI_MCP: pi's own project .pi/mcp.json is not
+#                  read under --no-approve), --bin (the pi binary; default
 #                  $CLAUDIVERSE_PI_BIN, else ~/.local/bin/pi); the Claude-only
 #                  options are refused. macOS only (sandbox-exec). The router
 #                  model that switches thinking on and off per run comes from
@@ -86,13 +99,38 @@
 #                  everything; writes anywhere else fail ("Operation not
 #                  permitted"), from its own tools and from bash alike
 #                  (cv-pi-sandbox.sh).
+#   --system-prompt-file F
+#                  pi only: the seat runs with file F as its system prompt, in
+#                  place of pi's own coding-assistant prompt (pi --system-prompt
+#                  F: pi 1.3.0 reads an existing path's contents, docs/cli.md
+#                  `--system-prompt <text|path>`). F must be a non-empty regular
+#                  file (pi reads an empty prompt as none and runs its own). Its
+#                  absolute path is passed, not its contents (nothing long on the
+#                  typed line, see the prompt file below), and is also the seat's
+#                  CLAUDIVERSE_PI_SYSTEM_PROMPT_FILE: pi overwrites its argv with
+#                  its process title, so the environment is where it can be read
+#                  back. pi reads the file when it starts.
 #
 # Defaults from the environment, for a caller that cannot pass flags (a
 # cv-runner slot, whose launcher exports them; the runner's env reaches this
 # script): CV_SPAWN_ORIGIN, CV_SPAWN_POOLED=1, CV_SPAWN_CONFIG_DIR,
 # CV_SPAWN_OAUTH_TOKEN_FILE, CV_SPAWN_POOL_ONLY=1, CV_SPAWN_RUNTIME,
 # CV_SPAWN_PI_MAX (pi seats one machine may run at once; default 1, as the
-# model host holds one big model). Flags win.
+# model host holds one big model), CV_SPAWN_CARRY_ENV (space-separated names,
+# added to --carry-env: a runner slot whose workers run on another endpoint,
+# e.g. lorem-fleet's GLM slots on Z.ai, 2026-11-06). Flags win.
+#
+# The local relay (claudiverse-host-agent lib/relay.mjs): a pooled seat's
+# ANTHROPIC_BASE_URL is http://127.0.0.1:<port>/seat/<title> instead of the
+# server's /proxy/seat/<title> when this machine's host agent runs its relay;
+# the relay forwards to the server's proxy with the seat's own headers, and
+# goes straight to Anthropic on the pool's synced tokens while the server is
+# away (2026-12-08: a hung server stopped every pooled seat for ~40 min). The
+# port: $CV_SPAWN_RELAY_PORT (the host agent passes its own), else "relay_port"
+# in the host agent's config ($CLAUDIVERSE_HOST_AGENT_CONFIG, else
+# ~/.config/claudiverse/host-agent.json). Used only when its /_relay answers
+# within 2 s at launch; otherwise, or with CV_SPAWN_NO_RELAY=1, the server's
+# proxy as before. The headers are the same either way.
 #
 # Notes:
 #  - 'auto' mode is the recommended default for unattended spawns: it runs the
@@ -136,6 +174,7 @@ DEBUG=""
 # is known, to a Claude seat only (they describe a machine's Claude login).
 POOLED=""
 POOL_ONLY=""
+GLM_PROVIDER=""
 CONFIG_DIR=""
 OAUTH_FILE=""
 MCPS=()
@@ -148,6 +187,7 @@ CARRY_ENV=()
 RUNTIME="${CV_SPAWN_RUNTIME:-claude}"
 BIN_ARG=""
 WRITES=()
+SYSTEM_PROMPT_FILE=""
 
 if [ $# -lt 1 ]; then
   echo "usage: cv-spawn.sh <working_dir> [--title T] [--mcp CFG] [--mode MODE] [--prompt ... | --prompt-file F] [--token TOK] [--url URL] [--bin PATH]" >&2
@@ -173,6 +213,7 @@ while [ $# -gt 0 ]; do
     --debug)  DEBUG=1; shift;;
     --pooled) POOLED=1; shift;;
     --pool-only) POOL_ONLY=1; shift;;
+    --glm-provider) GLM_PROVIDER="$2"; shift 2;;
     --config-dir) CONFIG_DIR="$2"; shift 2;;
     --oauth-token-file) OAUTH_FILE="$2"; shift 2;;
     --token)  TOKEN="$2"; shift 2;;
@@ -180,6 +221,7 @@ while [ $# -gt 0 ]; do
     --bin)    BIN_ARG="$2"; shift 2;;
     --runtime) RUNTIME="$2"; shift 2;;
     --write)  IFS=: read -r -a _w <<< "$2"; WRITES+=("${_w[@]}"); shift 2;;
+    --system-prompt-file) SYSTEM_PROMPT_FILE="$2"; shift 2;;
     --claude-arg) CLAUDE_ARGS+=("$2"); shift 2;;
     --carry-env)
       printf '%s' "$2" | grep -Eq '^[A-Z_][A-Z0-9_]*$' || { echo "cv-spawn: --carry-env needs a variable name, got: $2" >&2; exit 2; }
@@ -198,10 +240,15 @@ case "$RUNTIME" in
     [ -z "$BIN_ARG" ] || CLAUDE_BIN="$BIN_ARG"
     [ -x "$CLAUDE_BIN" ] || { echo "cv-spawn: claude binary not executable: $CLAUDE_BIN" >&2; exit 1; }
     [ "${#WRITES[@]}" -eq 0 ] || { echo "cv-spawn: --write is for --runtime pi (a Claude seat's limits are its permission mode)" >&2; exit 2; }
+    [ -z "$SYSTEM_PROMPT_FILE" ] || { echo "cv-spawn: --system-prompt-file is for --runtime pi (a Claude seat takes it as --claude-arg --system-prompt-file --claude-arg F)" >&2; exit 2; }
     POOLED="${POOLED:-${CV_SPAWN_POOLED:-}}"
     POOL_ONLY="${POOL_ONLY:-${CV_SPAWN_POOL_ONLY:-}}"
     CONFIG_DIR="${CONFIG_DIR:-${CV_SPAWN_CONFIG_DIR:-}}"
     OAUTH_FILE="${OAUTH_FILE:-${CV_SPAWN_OAUTH_TOKEN_FILE:-}}"
+    for n in ${CV_SPAWN_CARRY_ENV:-}; do
+      printf '%s' "$n" | grep -Eq '^[A-Z_][A-Z0-9_]*$' || { echo "cv-spawn: CV_SPAWN_CARRY_ENV holds a bad variable name: $n" >&2; exit 2; }
+      CARRY_ENV+=("$n")
+    done
     ;;
   pi)
     PI_BIN="${BIN_ARG:-${CLAUDIVERSE_PI_BIN:-$HOME/.local/bin/pi}}"
@@ -213,15 +260,18 @@ case "$RUNTIME" in
     [ -z "$POOLED$POOL_ONLY" ] || pi_refuse+=(--pooled/--pool-only)
     [ -z "$CONFIG_DIR" ] || pi_refuse+=(--config-dir)
     [ -z "$OAUTH_FILE" ] || pi_refuse+=(--oauth-token-file)
-    [ -z "$RESUME" ] || pi_refuse+=(--resume)
-    [ -z "$EFFORT" ] || pi_refuse+=(--effort)
     [ -z "$PROFILE$REVISION" ] || pi_refuse+=(--profile/--revision)
-    [ "${#MCPS[@]}" -eq 0 ] || pi_refuse+=(--mcp)
     [ "${#CLAUDE_ARGS[@]}" -eq 0 ] || pi_refuse+=(--claude-arg)
     [ "${#CARRY_ENV[@]}" -eq 0 ] || pi_refuse+=(--carry-env)
     [ "$MODE" = auto ] || pi_refuse+=(--mode)
     [ "${#pi_refuse[@]}" -eq 0 ] || { echo "cv-spawn: --runtime pi does not take: ${pi_refuse[*]}" >&2; exit 2; }
     [ "${#WRITES[@]}" -gt 0 ] || WRITES=("$WORKDIR_ABS")
+    # The system prompt file, by absolute path (pi reads it when it starts).
+    if [ -n "$SYSTEM_PROMPT_FILE" ]; then
+      [ -f "$SYSTEM_PROMPT_FILE" ] && [ -r "$SYSTEM_PROMPT_FILE" ] && [ -s "$SYSTEM_PROMPT_FILE" ] \
+        || { echo "cv-spawn: --system-prompt-file is not a readable, non-empty file: $SYSTEM_PROMPT_FILE" >&2; exit 2; }
+      SYSTEM_PROMPT_FILE="$(cd "$(dirname "$SYSTEM_PROMPT_FILE")" && pwd)/$(basename "$SYSTEM_PROMPT_FILE")"
+    fi
     # One machine runs at most CV_SPAWN_PI_MAX pi seats (default 1): the model
     # host holds one big model (measured on the M1, 64 GB: the 27B q8 takes
     # 35.6 GB). Refused, never made room for: a runner's task must not close a
@@ -293,12 +343,43 @@ for v in "$PROFILE" "$REVISION"; do
   [[ -z "$v" || "$v" =~ ^[0-9]{1,12}$ ]] || { echo "cv-spawn: --profile/--revision must be integers, got: $v" >&2; exit 2; }
 done
 
+# --glm-provider: the proxy serves this seat's GLM/DeepSeek requests from that
+# provider (vibe, mistral, opencode-go, zai) or that one credential (its
+# label) only, never another (x-claudiverse-glm-provider; glm-models.md).
+if [ -n "$GLM_PROVIDER" ]; then
+  [ -n "$POOLED" ] || { echo "cv-spawn: --glm-provider needs --pooled or --pool-only (the header rides the pool's)" >&2; exit 2; }
+  printf '%s' "$GLM_PROVIDER" | grep -Eq '^[A-Za-z0-9._ -]{1,60}$' || { echo "cv-spawn: --glm-provider is a provider or credential label, got: $GLM_PROVIDER" >&2; exit 2; }
+fi
+
+# The local relay's port (see the header), or nothing.
+relay_port() {
+  if [ -n "${CV_SPAWN_RELAY_PORT:-}" ]; then printf '%s' "$CV_SPAWN_RELAY_PORT"; return 0; fi
+  local cfg="${CLAUDIVERSE_HOST_AGENT_CONFIG:-$HOME/.config/claudiverse/host-agent.json}"
+  [ -r "$cfg" ] || return 0
+  # Only relay_port is printed: the file also holds the host's tokens.
+  node -e 'try { const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).relay_port; if (Number.isInteger(p) && p > 0) process.stdout.write(String(p)); } catch {}' "$cfg" 2>/dev/null || true
+}
+
 # One variable, newline-separated "Name: value" lines (measured on 2.1.289:
 # all three arrive).
 POOL_ENV=""
 if [ -n "$POOLED" ]; then
   HDRS="X-Claudiverse-Token: $TOKEN"$'\n'"X-Claudiverse-Pool: 1"$'\n'"X-Claudiverse-Observe: off"
-  POOL_ENV="ANTHROPIC_BASE_URL=$(printf %q "${URL%/}/proxy/seat/$TITLE") "
+  [ -z "$GLM_PROVIDER" ] || HDRS+=$'\n'"X-Claudiverse-Glm-Provider: $GLM_PROVIDER"
+  # The seat's fleet with its very first model request (the proxy's
+  # ZaiKeys.note_fleet/3): a runner stamps the fleet on the seat's row only after
+  # those, so for ~5 s a fleet-restricted credential (Numes, Freebuff) was
+  # withheld from a new worker (#3887, 2026-12-08).
+  [ -z "$FLEET" ] || HDRS+=$'\n'"X-Claudiverse-Fleet: $FLEET"
+  BASE="${URL%/}/proxy/seat/$TITLE"
+  RELAY_PORT="$(relay_port)"
+  # The relay takes a title of [A-Za-z0-9._-]{1,64} only (its path is not
+  # escaped); any other title goes to the server as before.
+  if [ -z "${CV_SPAWN_NO_RELAY:-}" ] && [[ "$RELAY_PORT" =~ ^[0-9]{1,5}$ ]] && [[ "$TITLE" =~ ^[A-Za-z0-9._-]{1,64}$ ]] && [[ ! "$TITLE" =~ ^\.+$ ]] \
+     && relay_says="$(curl -s --max-time 2 "http://127.0.0.1:$RELAY_PORT/_relay" 2>/dev/null)" && [[ "$relay_says" =~ ^(pool|direct)$ ]]; then
+    BASE="http://127.0.0.1:$RELAY_PORT/seat/$TITLE"
+  fi
+  POOL_ENV="ANTHROPIC_BASE_URL=$(printf %q "$BASE") "
 fi
 
 # The secrets, for the env file (never the typed line): the seat token, the
@@ -306,6 +387,12 @@ fi
 SECRETS="export CLAUDIVERSE_TOKEN=$(printf %q "$TOKEN")"$'\n'
 [ -z "$POOLED" ] || SECRETS+="export ANTHROPIC_CUSTOM_HEADERS=$(printf %q "$HDRS")"$'\n'
 for n in ${CARRY_ENV[@]+"${CARRY_ENV[@]}"}; do SECRETS+="export $n=$(printf %q "${!n-}")"$'\n'; done
+
+# A session uuid only: it reaches the shell line, so nothing else is let through.
+if [ -n "$RESUME" ]; then
+  printf '%s' "$RESUME" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' \
+    || { echo "cv-spawn: --resume needs a session uuid, got: $RESUME" >&2; exit 2; }
+fi
 
 # Build the command (quoted so paths/prompts with spaces survive). It runs in a
 # subshell that has sourced the env file (see LAUNCH below).
@@ -316,12 +403,26 @@ if [ "$RUNTIME" = pi ]; then
   mkdir -p -m 700 "$SBX_DIR" && chmod 700 "$SBX_DIR" || { echo "cv-spawn: cannot create $SBX_DIR" >&2; exit 1; }
   SBX_FILE="$(umask 077 && mktemp "$SBX_DIR/cv-sbx-XXXXXX")" || { echo "cv-spawn: cannot create a sandbox profile" >&2; exit 1; }
   "$CV_SPAWN_HERE/cv-pi-sandbox.sh" "${WRITES[@]}" > "$SBX_FILE" || { rm -f "$SBX_FILE"; exit 1; }
+  # The seat's own MCP servers: absolute paths, colon-joined, each readable.
+  PI_MCP=""
+  for cfg in ${MCPS[@]+"${MCPS[@]}"}; do
+    [ -r "$cfg" ] || { rm -f "$SBX_FILE"; echo "cv-spawn: --mcp file not readable: $cfg" >&2; exit 2; }
+    abs="$(cd "$(dirname "$cfg")" && pwd)/$(basename "$cfg")"
+    PI_MCP="${PI_MCP:+$PI_MCP:}$abs"
+  done
   # The title is CLAUDIVERSE_PI_TITLE and the origin CLAUDIVERSE_PI_ORIGIN: a
   # pi started from a Claude seat's shell inherits that seat's
   # CLAUDIVERSE_TITLE/_ORIGIN, and once registered under the parent's title
-  # and knocked it off the server (2026-10-18). Thinking is "off" as the base
-  # level; the extension's router turns it off per run for real
-  # (reasoning_effort "none"), as pi's own "off" does nothing on Qwen 3.x.
+  # and knocked it off the server (2026-10-18). PI_BG_FEATURES (the
+  # pi-background-tasks package, installed in ~/.pi/agent since 2026-10-28):
+  # background shell jobs only. Not its delegate: its child loads no
+  # extensions, so on a glm/ seat every bg_delegate failed with 'Unknown
+  # provider "glm"' (wc3-hostbot-glm-4, 2026-10-29); agents are pi-subagents'
+  # subagent tool, whose child gets glm-models.ts. Not its Anthropic
+  # attribution or its fusion tools either, which need an Anthropic or ChatGPT
+  # subscription login a pi seat does not have. Thinking is --effort, else
+  # "off" as the base level; the extension's router turns it off per run for
+  # real (reasoning_effort "none"), as pi's own "off" does nothing on Qwen 3.x.
   CMD="CLAUDIVERSE_PI_TITLE=$(printf %q "$TITLE") \
 CLAUDIVERSE_PI_ORIGIN=$(printf %q "$ORIGIN") \
 CLAUDIVERSE_TMUX=$(printf %q "$TITLE") \
@@ -329,10 +430,15 @@ ${FLEET:+CLAUDIVERSE_FLEET=$(printf %q "$FLEET") }\
 ${HOSTNAME_ARG:+CLAUDIVERSE_HOST=$(printf %q "$HOSTNAME_ARG") }\
 ${CLAUDIVERSE_PI_ROUTER_URL:+CLAUDIVERSE_PI_ROUTER_URL=$(printf %q "$CLAUDIVERSE_PI_ROUTER_URL") }\
 ${CLAUDIVERSE_PI_ROUTER_MODEL:+CLAUDIVERSE_PI_ROUTER_MODEL=$(printf %q "$CLAUDIVERSE_PI_ROUTER_MODEL") }\
+${PI_MCP:+CLAUDIVERSE_PI_MCP=$(printf %q "$PI_MCP") }\
+${SYSTEM_PROMPT_FILE:+CLAUDIVERSE_PI_SYSTEM_PROMPT_FILE=$(printf %q "$SYSTEM_PROMPT_FILE") }\
+PI_BG_FEATURES=$(printf %q "${PI_BG_FEATURES:-process}") \
 CLAUDIVERSE_URL=$(printf %q "$URL") \
-exec sandbox-exec -f $(printf %q "$SBX_FILE") $(printf %q "$PI_BIN") --no-approve --thinking off \
+exec sandbox-exec -f $(printf %q "$SBX_FILE") $(printf %q "$PI_BIN") --no-approve --thinking $(printf %q "${EFFORT:-off}") \
 -e $(printf %q "$CV_SPAWN_HERE/../mods/claudiverse-pi-seat/index.ts") --name $(printf %q "$TITLE")"
   [ -n "$MODEL" ] && CMD="$CMD --model $(printf %q "$MODEL")"
+  [ -n "$RESUME" ] && CMD="$CMD --session $(printf %q "$RESUME")"
+  [ -n "$SYSTEM_PROMPT_FILE" ] && CMD="$CMD --system-prompt $(printf %q "$SYSTEM_PROMPT_FILE")"
 else
   CMD="CLAUDIVERSE_TITLE=$(printf %q "$TITLE") \
   CLAUDIVERSE_ORIGIN=$(printf %q "$ORIGIN") \
@@ -357,17 +463,21 @@ else
   # the folder ("standalone-carol-49" for the seat standalone-carol). A binary
   # without the flag is launched as before.
   "$CLAUDE_BIN" --help 2>/dev/null | grep -q -- '--name <name>' && CMD="$CMD --name $(printf %q "$TITLE")"
+  # A GLM model always runs with its 1M-context id (operator 2026-11-26: "fix it so
+  # its always [1m]"). Claude Code reads a bare glm-* id as a 200K-class model; the
+  # proxy strips the suffix before any upstream. stadia-an1 on bare glm-5.3 auto-
+  # compacted at 176k-284k despite a 450k autoCompactWindow (whether the bare id was
+  # the cause is still being observed). DeepSeek is left alone: it takes no suffix.
+  case "$MODEL" in
+    *"[1m]") ;;
+    glm-*) MODEL="$MODEL[1m]" ;;
+  esac
   # --model is APPENDED ONLY IF ASKED FOR. An empty MODEL must not emit `--model ""`,
   # which the binary would read as an explicit empty model rather than as "unset".
   [ -n "$MODEL" ] && CMD="$CMD --model $(printf %q "$MODEL")"
   [ -n "$EFFORT" ] && CMD="$CMD --effort $(printf %q "$EFFORT")"
   for a in ${CLAUDE_ARGS[@]+"${CLAUDE_ARGS[@]}"}; do CMD="$CMD $(printf %q "$a")"; done
-  # A session uuid only: it reaches the shell line, so nothing else is let through.
-  if [ -n "$RESUME" ]; then
-    printf '%s' "$RESUME" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' \
-      || { echo "cv-spawn: --resume needs a session uuid, got: $RESUME" >&2; exit 2; }
-    CMD="$CMD --resume $(printf %q "$RESUME")"
-  fi
+  [ -n "$RESUME" ] && CMD="$CMD --resume $(printf %q "$RESUME")"
 fi
 
 # THE PROMPT GOES VIA A FILE, NEVER INLINE ON THE COMMAND LINE.
@@ -424,6 +534,12 @@ if [ -n "$PROMPT" ] || [ -n "$PROMPT_FROM" ]; then
     # pi takes @files before its message and attaches them; it reads anywhere.
     CMD="$CMD $(printf %q "@$PROMPT_FILE") $(printf %q "Your instructions are in the attached file - read all of it and follow it.")"
   else
+    # Since 2.1.326 --add-dir asks to trust a folder never trusted ("Adding a
+    # new directory… Yes, add it"), and the seat waits there. MEASURED
+    # 2026-11-20 on 2.1.329 (wc3-frames): every prompt spawn stopped at it;
+    # trusted as cv-trust trusts the working folder, it starts unasked.
+    CLAUDE_CONFIG_DIR="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-}}" node "$CV_SPAWN_HERE/cv-trust.mjs" "$PROMPT_DIR" \
+      || { echo "cv-spawn: not starting ${TITLE:-the seat}: it would wait at Claude Code's trust dialog for $PROMPT_DIR" >&2; exit 1; }
     CMD="${CMD/ --permission-mode / --add-dir $(printf %q "$PROMPT_DIR") --permission-mode }"
     CMD="$CMD $(printf %q "Your instructions are in @$PROMPT_FILE - read all of it and follow it.")"
   fi
@@ -451,14 +567,34 @@ tmux new-session -d -s "$TITLE" -x 220 -y 50
 # shadowed by a wrapper on at least one machine in this fleet and rejects the
 # flags you would reach for, which turns this gate into an unconditional
 # failure. No external command, nothing to shadow.
+#
+# ONE probe in flight at a time. A probe sent every 0.2 s piled up as typed-
+# ahead input behind a slow prompt (oh-my-zsh runs git status on each redraw
+# in a big repo), the launch line queued behind ~40 of them, and by the time
+# the shell reached it the env file below was already deleted: nothing
+# started. MEASURED 2026-11-09 norgips-s2-t38390 and 2026-11-10
+# norgips-s1-t40870. Now a probe gets 3 s to answer before the next is sent,
+# and the launch waits until the pane has stopped changing, so nothing typed
+# earlier is still queued ahead of it.
 ready=0
-for _ in $(seq 1 100); do
+for _ in $(seq 1 8); do
   tmux send-keys -t "$TITLE" 'printf "CV""READY\n"' Enter
-  sleep 0.2
-  pane="$(tmux capture-pane -p -t "$TITLE" 2>/dev/null)"
-  if [[ "$pane" == *CVREADY* ]]; then ready=1; break; fi
+  for _ in $(seq 1 15); do
+    sleep 0.2
+    pane="$(tmux capture-pane -p -t "$TITLE" 2>/dev/null)"
+    if [[ "$pane" == *CVREADY* ]]; then ready=1; break 2; fi
+  done
 done
-[ "$ready" = 1 ] || { echo "cv-spawn: shell in '$TITLE' never became ready (20s)" >&2; tmux kill-session -t "$TITLE" 2>/dev/null; exit 1; }
+[ "$ready" = 1 ] || { echo "cv-spawn: shell in '$TITLE' never became ready (24s)" >&2; tmux kill-session -t "$TITLE" 2>/dev/null; exit 1; }
+# Quiet: the same screen twice, 0.5 s apart (at most 10 s): every probe
+# still queued has run and the prompt is idle.
+prev=""
+for _ in $(seq 1 20); do
+  sleep 0.5
+  pane="$(tmux capture-pane -p -t "$TITLE" 2>/dev/null)"
+  [ "$pane" = "$prev" ] && break
+  prev="$pane"
+done
 
 # The secrets, in a file only this user can read, in a folder only this user
 # can open. The typed line names the file, sources it in a subshell, deletes

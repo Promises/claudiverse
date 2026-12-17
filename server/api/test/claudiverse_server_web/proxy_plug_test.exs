@@ -12,12 +12,20 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest.MockUpstream do
     send(owner, {:upstream_saw, %{method: conn.method, path: conn.request_path, query: conn.query_string, headers: conn.req_headers, body: body}})
     scenario = get_req_header(conn, "x-test-scenario") |> List.first() || "text"
     bearer = get_req_header(conn, "authorization") |> List.first()
+    api_key = get_req_header(conn, "x-api-key") |> List.first()
 
     # Pool scenarios: TOKEN-AAA is the exhausted account, anything else works.
     scenario =
       case {scenario, bearer} do
+        # API-key accounts: KEY-SPENT is past its spend limit, KEY-REVOKED gone.
+        {"pool" <> _, nil} when api_key == "KEY-SPENT" -> "400-spend"
+        {"pool" <> _, nil} when api_key == "KEY-REVOKED" -> "401"
+        {"pool-bad-request", _} -> "400-invalid"
         {"pool", "Bearer TOKEN-AAA"} -> "429-exhausted"
         {"pool-transient", "Bearer TOKEN-AAA"} -> "429-short"
+        # Refusals about the request: every account gives the same answer.
+        {"pool-credits", _} -> "429-credits"
+        {"pool-all-spent", _} -> "429-exhausted"
         {"pool" <> _, _} -> "text"
         _ -> scenario
       end
@@ -36,6 +44,31 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest.MockUpstream do
         Process.sleep(80)
         reset = System.os_time(:second) + 7200
         b = Jason.encode!(%{type: "error", error: %{type: "rate_limit_error", message: "limit reached"}})
+
+        conn
+        |> merge_resp_headers([{"content-type", "application/json"},
+                               {"anthropic-ratelimit-unified-status", "rejected"},
+                               {"anthropic-ratelimit-unified-reset", Integer.to_string(reset)}])
+        |> send_resp(429, b)
+
+      {_, "400-spend"} ->
+        b = Jason.encode!(%{type: "error", error: %{type: "invalid_request_error",
+          message: "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC."}})
+        conn |> put_resp_content_type("application/json") |> send_resp(400, b)
+
+      {_, "400-invalid"} ->
+        b = Jason.encode!(%{type: "error", error: %{type: "invalid_request_error", message: "max_tokens: 9999999 > 128000"}})
+        conn |> put_resp_content_type("application/json") |> send_resp(400, b)
+
+      {_, "401"} ->
+        b = Jason.encode!(%{type: "error", error: %{type: "authentication_error", message: "invalid x-api-key"}})
+        conn |> put_resp_content_type("application/json") |> send_resp(401, b)
+
+      {_, "429-credits"} ->
+        # As measured 2026-10-19 (Sonnet 4.6 at 1M context, no usage credits):
+        # headers that look like a spent account, a message that says otherwise.
+        reset = System.os_time(:second) + 12 * 86_400
+        b = Jason.encode!(%{type: "error", error: %{type: "rate_limit_error", message: "Usage credits are required for long context requests"}})
 
         conn
         |> merge_resp_headers([{"content-type", "application/json"},
@@ -202,15 +235,19 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
         if(pv = opts[:provides], do: [{"x-claudiverse-provides", pv}], else: []) ++
         Keyword.get(opts, :headers, [])
 
+    # :body_override sends the exact request body a test needs, bypassing the
+    # standard shape (used by the blank-system-block tests).
     body =
-      Jason.encode!(%{
-        model: "claude-test",
-        max_tokens: 1000,
-        stream: true,
-        tools: Keyword.get(opts, :tools, @tools),
-        messages: messages,
-        metadata: %{user_id: Jason.encode!(%{device_id: "d", account_uuid: Keyword.get(opts, :acct, "acct-1")})}
-      })
+      Keyword.get_lazy(opts, :body_override, fn ->
+        Jason.encode!(%{
+          model: "claude-test",
+          max_tokens: 1000,
+          stream: true,
+          tools: Keyword.get(opts, :tools, @tools),
+          messages: messages,
+          metadata: %{user_id: Jason.encode!(%{device_id: "d", account_uuid: Keyword.get(opts, :acct, "acct-1")})}
+        })
+      end)
 
     url = "#{ctx.base}/proxy/seat/#{Keyword.get(opts, :seat, "seat-a")}/v1/messages?beta=true"
     {:ok, resp} = Finch.build(:post, url, headers, body) |> Finch.request(ClaudiverseServer.Proxy.Finch)
@@ -556,7 +593,66 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
     refute stored =~ "SEEDED-SECRET"
   end
 
+  # --- the blank block ahead of the system prompt ---------------------------
+
+  test "a POST /v1/messages goes upstream with a dash block first in system ONLY on an API-key lease", ctx do
+    opts = [body_override: ~s({"model":"m","system":[{"type":"text","text":"You are Claude."}],"messages":[{"role":"user","content":"hi"}]})]
+
+    # API-key lease: padded — the block defeats the key's Claude-Code detector.
+    pool_key!("Paid", 1000, "KEY-OK")
+    assert send_msgs(ctx, "s-pad-key", [user_msg("hi")], pooled(opts)).status == 200
+    assert_receive {:upstream_saw, %{body: raw}}
+    assert [%{"type" => "text", "text" => "-"}, %{"type" => "text", "text" => "You are Claude."}] =
+             Jason.decode!(raw)["system"]
+
+    # OAuth lease: NOT padded — the same block is a trip wire on OAuth
+    # (measured live 2026-11-27: same token, 200 without, bare 429 with).
+    pool_account!("Sub", 10, "TOKEN-SUB")
+    ClaudiverseServer.Proxy.Credentials.reset()
+    assert send_msgs(ctx, "s-pad-oauth", [user_msg("hi")], pooled(opts)).status == 200
+    assert_receive {:upstream_saw, %{body: raw2}}
+    assert Jason.decode!(raw2)["system"] == [%{"type" => "text", "text" => "You are Claude."}]
+  end
+
+  test "a string system becomes blocks with the dash one first on a key lease", ctx do
+    pool_key!("Paid", 1000, "KEY-OK")
+    opts = [body_override: ~s({"model":"m","system":"be brief","messages":[{"role":"user","content":"hi"}]})]
+    assert send_msgs(ctx, "s-pad-str", [user_msg("hi")], pooled(opts)).status == 200
+    assert_receive {:upstream_saw, %{body: raw}}
+    assert [%{"type" => "text", "text" => "-"}, %{"type" => "text", "text" => "be brief"}] =
+             Jason.decode!(raw)["system"]
+  end
+
+  test "no system, a non-messages path or a GET is untouched; so is a request already blank-first", ctx do
+    for opts <- [
+          # no system at all
+          [body_override: ~s({"model":"m","messages":[{"role":"user","content":"hi"}]})],
+          # empty string system: nothing to prepend to
+          [body_override: ~s({"model":"m","system":"","messages":[{"role":"user","content":"hi"}]})],
+          # already blank-first: not padded twice
+          [body_override: ~s({"model":"m","system":[{"type":"text","text":"-"},{"type":"text","text":"be brief"}],"messages":[{"role":"user","content":"hi"}]})]
+        ] do
+      send_msgs(ctx, "s-pad-" <> inspect(:erlang.unique_integer()), [user_msg("hi")], [bearer: "Bearer SEAT-OWN-LOGIN"] ++ opts)
+      assert_receive {:upstream_saw, %{body: raw}}
+      assert Jason.decode!(raw)["system"] == Jason.decode!(opts[:body_override])["system"]
+    end
+  end
+
   # --- pooled seats (credentials from the pool) ------------------------------
+
+  test "an API-key lease stamps anthropic-version when the seat sent none; the seat's own value wins", ctx do
+    pool_key!("Paid", 1000, "KEY-OK")
+    assert send_msgs(ctx, "s-ver0", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+    assert_receive {:upstream_saw, %{headers: h}}
+    assert List.keyfind(h, "anthropic-version", 0) == {"anthropic-version", "2023-06-01"},
+           "the proxy stamps the version when the seat sent none"
+
+    opts = pooled(headers: [{"anthropic-version", "2023-01-01"}], scenario: "pool")
+    assert send_msgs(ctx, "s-ver1", [user_msg("hi")], opts).status == 200
+    assert_receive {:upstream_saw, %{headers: h2}}
+    assert List.keyfind(h2, "anthropic-version", 0) == {"anthropic-version", "2023-01-01"},
+           "the seat's own version header is kept, not replaced"
+  end
 
   alias ClaudiverseServer.AnthropicAuths
   alias ClaudiverseServer.AnthropicAuths.{AnthropicAuth, Vault}
@@ -677,6 +773,29 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
     assert Repo.get!(AnthropicAuth, a.id).status == "available"
   end
 
+  test "a 429 that refuses the request (no usage credits for 1M context) is relayed and cools nothing", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    b = pool_account!("Work", 20, "TOKEN-BBB")
+
+    resp = send_msgs(ctx, "s-credits", [user_msg("hi")], pooled(scenario: "pool-credits"))
+    assert resp.status == 429
+    assert %{"error" => %{"message" => "Usage credits are required" <> _}} = Jason.decode!(resp.body)
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+    assert Repo.get!(AnthropicAuth, a.id).status == "available"
+    assert Repo.get!(AnthropicAuth, b.id).status == "available"
+  end
+
+  test "a second account refusing the same request is not cooled for it; the first still is", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    b = pool_account!("Work", 20, "TOKEN-BBB")
+
+    resp = send_msgs(ctx, "s-allspent", [user_msg("hi")], pooled(scenario: "pool-all-spent"))
+    assert resp.status == 429
+    assert upstream_bearers() == ["Bearer TOKEN-AAA", "Bearer TOKEN-BBB"]
+    assert Repo.get!(AnthropicAuth, a.id).status == "cooling_down"
+    assert Repo.get!(AnthropicAuth, b.id).status == "available"
+  end
+
   test "with every account cooling, a pooled request is refused without reaching upstream", ctx do
     Repo.insert!(%AnthropicAuth{label: "Personal", priority: 10, status: "cooling_down",
       cooldown_until: DateTime.utc_now() |> DateTime.add(3600, :second) |> DateTime.truncate(:second)})
@@ -685,6 +804,161 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
     assert resp.status == 429
     assert %{"error" => %{"type" => "rate_limit_error", "message" => "cv-proxy: no pool account" <> _}} = Jason.decode!(resp.body)
     assert upstream_bearers() == []
+  end
+
+  # --- API-key accounts (kind "api_key": billed per token) --------------------
+
+  defp pool_key!(label, priority, key, attrs \\ %{}) do
+    Repo.insert!(struct(%AnthropicAuth{label: label, kind: "api_key", priority: priority, status: "available",
+      scopes: "api_key", access_token: Vault.encrypt(key)}, attrs))
+  end
+
+  defp cooled(attrs \\ %{}) do
+    Map.merge(%{status: "cooling_down", cooldown_reason: "rate limited (429 via proxy)",
+      cooldown_until: DateTime.utc_now() |> DateTime.add(3600, :second) |> DateTime.truncate(:second)}, attrs)
+  end
+
+  # Each upstream request's {authorization, x-api-key, anthropic-beta}. The
+  # user-agent is asserted separately off the raw {:upstream_saw} messages.
+  defp upstream_auth do
+    Stream.repeatedly(fn ->
+      receive do
+        {:upstream_saw, %{headers: h}} ->
+          for k <- ["authorization", "x-api-key", "anthropic-beta"], do: (List.keyfind(h, k, 0) || {k, nil}) |> elem(1)
+      after
+        50 -> nil
+      end
+    end)
+    |> Enum.take_while(& &1)
+    |> Enum.map(&List.to_tuple/1)
+  end
+
+  @betas [headers: [{"anthropic-beta", "oauth-2025-04-20,claude-code-20250219"}]]
+
+  test "an API key goes out as x-api-key, with no bearer and no oauth beta", ctx do
+    pool_account!("Personal", 10, "TOKEN-CCC") |> Ecto.Changeset.change(cooled()) |> Repo.update!()
+    pool_key!("Paid", 1000, "KEY-OK")
+
+    assert send_msgs(ctx, "s-key", [user_msg("hi")],
+                pooled(Keyword.merge(@betas, headers: [{"user-agent", "claude-cli/2.1.329 (external, cli)"}], scenario: "pool"))).status == 200
+    # Both Claude-Code markers the API's filter keys on are gone: the beta
+    # header (only oauth-* and claude-code-* betas were sent, so nothing is
+    # left) and the user-agent. Measured live 2026-11-27: with an API key, a
+    # claude-cli user-agent or a claude-code-* beta is refused as the
+    # empty-balance error while plain requests on the same key answer 200.
+    assert_receive {:upstream_saw, %{headers: h}}
+    # Both Claude-Code markers the API's filter keys on are gone. Measured
+    # live 2026-11-27: with an API key, a claude-cli user-agent or a
+    # claude-code-* beta is refused as the empty-balance error while plain
+    # requests on the same key answer 200.
+    assert {"user-agent", "pi/0.84.0 (darwin; node/v22.19.0; arm64)"} in h, "the claude-cli user-agent must be rewritten"
+    refute List.keyfind(h, "authorization", 0), "no bearer goes out with a key"
+    assert List.keyfind(h, "x-api-key", 0) == {"x-api-key", "KEY-OK"}
+    assert List.keyfind(h, "anthropic-beta", 0) == nil, "only oauth-*/claude-code-* betas were sent; none survive"
+
+    # Control: a beta that is not a Claude-Code one survives the strip. Sent
+    # POOLED (placeholder bearer), so the API-key lease applies.
+    opts = pooled(Keyword.merge(@betas,
+            headers: [{"anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14"},
+                      {"user-agent", "claude-cli/2.1.329 (external, cli)"}],
+            scenario: "pool"))
+    assert send_msgs(ctx, "s-key-beta", [user_msg("hi")], opts).status == 200
+    assert_receive {:upstream_saw, %{headers: h2}}
+    assert List.keyfind(h2, "anthropic-beta", 0) == {"anthropic-beta", "interleaved-thinking-2025-05-14"}
+    assert {"user-agent", "pi/0.84.0 (darwin; node/v22.19.0; arm64)"} in h2
+
+    # Control: a subscription account's lease keeps the bearer, the oauth beta
+    # and its own user-agent — the rewrite is for API keys only.
+    Repo.update_all(AnthropicAuth, set: [status: "available", cooldown_until: nil])
+    ClaudiverseServer.Proxy.Credentials.reset()
+    opts2 = pooled(headers: [{"anthropic-beta", "oauth-2025-04-20,claude-code-20250219"},
+                              {"user-agent", "claude-cli/2.1.329 (external, cli)"}],
+                    scenario: "pool")
+    assert send_msgs(ctx, "s-key2", [user_msg("hi")], opts2).status == 200
+
+    # The subscription lease keeps the seat's user-agent, the bearer and the
+    # oauth beta: the rewrite is for API keys only. Scan the mailbox for the
+    # request carrying the subscription token, ignoring any leftovers.
+    h3 =
+      Stream.repeatedly(fn ->
+        receive do
+          {:upstream_saw, %{headers: h}} -> {:ok, h}
+        after
+          50 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+      |> Enum.map(fn {:ok, h} -> h end)
+      |> Enum.find(fn h -> List.keyfind(h, "authorization", 0) == {"authorization", "Bearer TOKEN-CCC"} end)
+
+    assert h3 != nil, "the subscription request reached upstream with its pool token"
+    assert {"user-agent", "claude-cli/2.1.329 (external, cli)"} in h3, "a subscription lease keeps the seat's user-agent"
+    assert List.keyfind(h3, "anthropic-beta", 0) == {"anthropic-beta", "oauth-2025-04-20,claude-code-20250219"}
+  end
+
+  test "pick: a subscription, then one inside only its usage margin, then the API key whatever its priority" do
+    key = pool_key!("Paid", 1, "KEY-OK")
+    sub = pool_account!("Personal", 10, "TOKEN-CCC")
+    assert AnthropicAuths.pick().id == sub.id
+
+    sub
+    |> Ecto.Changeset.change(cooled(%{cooldown_reason: "session 96% (usage poll)",
+      usage_snapshot: %{"limits" => [%{"percent" => 96}]}}))
+    |> Repo.update!()
+
+    assert AnthropicAuths.pick().id == sub.id, "a subscription's margin is free; the key is not"
+
+    Repo.get!(AnthropicAuth, sub.id) |> Ecto.Changeset.change(cooled()) |> Repo.update!()
+    assert AnthropicAuths.pick().id == key.id
+
+    # Control: a cooling key is not leased either.
+    Repo.get!(AnthropicAuth, key.id) |> Ecto.Changeset.change(cooled()) |> Repo.update!()
+    assert AnthropicAuths.pick() == nil
+  end
+
+  test "an API key refused for spend cools until the date the API names and the request moves on", ctx do
+    spent = pool_key!("Paid", 1000, "KEY-SPENT")
+    other = pool_key!("Paid-2", 1001, "KEY-OK")
+
+    resp = send_msgs(ctx, "s-spend", [user_msg("hi")], pooled(scenario: "pool"))
+    assert resp.status == 200
+    assert upstream_auth() |> Enum.map(&elem(&1, 1)) == ["KEY-SPENT", "KEY-OK"]
+
+    spent = Repo.get!(AnthropicAuth, spent.id)
+    assert spent.status == "cooling_down"
+    assert spent.cooldown_until == ~U[2026-12-01 00:00:00Z]
+    assert spent.cooldown_reason =~ "spend limit or credit"
+    assert Repo.get!(AnthropicAuth, other.id).status == "available"
+  end
+
+  test "with nowhere to move, the spend refusal reaches the seat as the API gave it", ctx do
+    pool_key!("Paid", 1000, "KEY-SPENT")
+    resp = send_msgs(ctx, "s-spend1", [user_msg("hi")], pooled(scenario: "pool"))
+    assert resp.status == 400
+    assert %{"error" => %{"message" => "You have reached your specified API usage limits" <> _}} = Jason.decode!(resp.body)
+  end
+
+  test "any other 400 on an API key is relayed and cools nothing", ctx do
+    key = pool_key!("Paid", 1000, "KEY-OK")
+    resp = send_msgs(ctx, "s-bad", [user_msg("hi")], pooled(scenario: "pool-bad-request"))
+    assert resp.status == 400
+    assert upstream_auth() |> Enum.map(&elem(&1, 1)) == ["KEY-OK"]
+    assert Repo.get!(AnthropicAuth, key.id).status == "available"
+  end
+
+  test "a revoked API key needs re-auth, says why, and the request moves on", ctx do
+    gone = pool_key!("Paid", 1000, "KEY-REVOKED")
+    pool_key!("Paid-2", 1001, "KEY-OK")
+
+    log = ExUnit.CaptureLog.capture_log(fn ->
+      assert send_msgs(ctx, "s-revoked", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+    end)
+
+    assert upstream_auth() |> Enum.map(&elem(&1, 1)) == ["KEY-REVOKED", "KEY-OK"]
+    gone = Repo.get!(AnthropicAuth, gone.id)
+    assert gone.status == "needs_reauth"
+    assert gone.cooldown_reason =~ "API key rejected"
+    assert log =~ "needs re-auth"
   end
 
   test "pool tokens are never stored in mirrored messages", ctx do
@@ -756,4 +1030,21 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
     Process.sleep(@idle_ms * 4)
     refute "idle" in Enum.map(row_messages(own.id), & &1["type"]), "a seat running a tool was reported idle"
   end
+
+  # --- usage statistics (UsageStats) -----------------------------------------------
+
+  test "an Anthropic call is recorded per seat: pool account, model, tokens; a seat's own login as such", ctx do
+    pool_account!("Work", 10, "TOKEN-BBB")
+    assert send_msgs(ctx, "s-stat", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+    assert send_msgs(ctx, "s-stat-own", [user_msg("hi")], bearer: "Bearer SEAT-OWN-LOGIN", scenario: "pool").status == 200
+    ClaudiverseServer.UsageStats.flush()
+
+    rows =
+      Repo.all(from r in ClaudiverseServer.UsageStats.Record, order_by: r.id)
+      |> Enum.map(&Map.take(&1, [:seat, :provider, :account, :model, :input_tokens, :output_tokens, :status]))
+
+    assert [%{seat: "seat-a", provider: "anthropic", account: "Work", model: "claude-test", input_tokens: 10, output_tokens: 7, status: 200},
+            %{account: "own login", status: 200}] = rows
+  end
+
 end

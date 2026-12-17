@@ -177,6 +177,17 @@ Every flag takes a value unless noted. Argument parsing is positional: the value
 
 `--model`, `--effort`, `--mcp`, `--bin` and `--fleet` are only forwarded to `cv-spawn.sh` when set. Validation tasks use `--validate-model` and `--validate-effort`; all other tasks use `--model` and `--effort`.
 
+### Model mix (per slot, 2026-12-03)
+
+At each claim the runner asks the server which model the task runs on (`POST /api/seat_settings/<slot>/pick_model {default: <the slot's model>}`), so a slot's models can be shifted without a restart (operator: "set up the runners so they can randomly use another model like opus/sonnet, then we can dynamically adjust how many goes to glm/deepseek/claude"). Two seat settings of the SLOT decide it, set with `PUT /api/seat_settings/<slot>` (app or super token):
+
+- `model_mix`: weights per model, e.g. `{"default": 70, "claude-sonnet-5": 20, "claude-opus-5-5": 10}`. `"default"` is the slot's own `--model` (or `--validate-model` for a validation task). Each claim draws one by weight. `null` turns it off.
+- `model_next`: one model for the slot's NEXT task only, ahead of the mix; the server clears it as it is used.
+
+Keys are `"default"` or a `claude-`, `glm-` or `deepseek-` model id; weights are whole numbers ≥ 0, at least one above 0. The proxy routes each worker by the model it runs, so a pooled slot needs nothing else: a Claude model leases from the Anthropic pool, a GLM or DeepSeek one goes to its credentials. The worker keeps the slot's `--mode` and `--effort`, and a slot's `accept_all` covers it whatever its model. The runner logs every task that does not run on the slot's own model (`#<id> runs on <model> (model mix|one-shot; …)`), and the usage statistics record each call's model per worker. If the server cannot answer, the task runs on the slot's own model and the log says so.
+
+⚠️ A cross-family validator slot must not draw its producers' family: give a validator slot no mix, or only other families.
+
 ### Startup validation (exit code 2)
 
 The runner exits with code 2, after printing a message to stderr, when:

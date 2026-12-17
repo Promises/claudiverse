@@ -7,6 +7,7 @@ defmodule ClaudiverseServerWeb.NotifyController do
   use ClaudiverseServerWeb, :controller
 
   alias ClaudiverseServer.Accounts
+  alias ClaudiverseServer.SeatSettings
 
   alias ClaudiverseServer.Sessions
   alias ClaudiverseServer.Sessions.Room
@@ -96,12 +97,23 @@ defmodule ClaudiverseServerWeb.NotifyController do
     force = interrupt or params["force"] in [true, "true"]
     app = Accounts.app_powers?(conn.assigns[:token_context])
 
+    # A seat the operator gave force_send (SeatSettings) may force, never interrupt.
+    seat_force = force and not interrupt and not app and SeatSettings.force_send?(conn.assigns.current_user.id, params["self"])
+
     cond do
+      # A pi seat (capability "queue") takes it as a STEER: it enters the
+      # running run at its next step, so it is delivered now (operator
+      # 2026-10-28). A Claude seat is held, then queued, as the app's Send.
+      seat_force ->
+        meta = %{id: Room.message_id(), interrupt: false, client_send_id: nil, queue: true, source: "cv"}
+        steer = fn sid -> if queue_target?(sid), do: Map.put(meta, :deliver, "steer"), else: meta end
+        deliver_send(conn, params, &Room.queue_message(&1, &2, steer.(&1)), meta.id, &from_seat/3)
+
       force and not app ->
-        conn |> put_status(:forbidden) |> json(%{error: "#{if interrupt, do: "interrupt", else: "force"} is app-only"})
+        conn |> put_status(:forbidden) |> json(%{error: "#{if interrupt, do: "interrupt", else: "force"} is app-only#{if interrupt, do: "", else: " unless the operator gives this seat force_send"}"})
 
       app ->
-        meta = %{id: Room.message_id(), interrupt: interrupt, client_send_id: client_send_id(params)}
+        meta = %{id: Room.message_id(), interrupt: interrupt, client_send_id: client_send_id(params), queue: true, source: "app"}
         deliver =
           cond do
             interrupt -> &Room.force_message(&1, &2, meta)
@@ -111,10 +123,47 @@ defmodule ClaudiverseServerWeb.NotifyController do
 
         deliver_send(conn, params, deliver, meta.id)
 
+      # A seat's cv_send: reject-busy, to every seat (operator 2026-10-27: a
+      # seat must not queue work into a busy pi seat), and says who sent it
+      # (from_seat/3).
       true ->
-        deliver_send(conn, params, &Room.send_message/2, nil)
+        deliver_send(conn, params, &Room.send_message/2, nil, &from_seat/3)
     end
   end
+
+  defp queue_target?(session_id) do
+    case Sessions.get_session(session_id) do
+      %{capabilities: caps} when is_list(caps) -> "queue" in caps
+      _ -> false
+    end
+  end
+
+  # A seat's prompt to another seat starts with "[FROM -> TO] ", FROM being
+  # the sender's `self` (cv-mcp always sends it): pi has no other way to tell
+  # another seat's prompt from the operator's (operator 2026-10-27), and the
+  # operator made it the default for every seat (2026-10-30). A caller that
+  # does not name itself keeps its exact text, except to a pi seat (capability
+  # "queue"), which still gets "a seat".
+  defp from_seat(%{title: to} = session, params, content) when is_binary(content) do
+    # Not in front of a slash command: the seat would read "[A -> B] /compact"
+    # as a prompt and submit it as text, not run it (2026-11-10).
+    from =
+      if inbox_command(content), do: nil, else: from_name(session, params)
+
+    if from, do: "[#{from} -> #{to}] " <> content, else: content
+  end
+
+  defp from_seat(_session, _params, content), do: content
+
+  defp from_name(session, params) do
+    case params["self"] do
+      s when is_binary(s) and s != "" -> s
+      _ -> if queue_caps?(session), do: "a seat"
+    end
+  end
+
+  defp queue_caps?(%{capabilities: caps}) when is_list(caps), do: "queue" in caps
+  defp queue_caps?(_), do: false
 
   # 🔴 A STOPPED ROW IS NOT A DELIVERY. A seat that restarts lands on a NEW row,
   # and a sender holding the old id was told "delivered" while the message went
@@ -133,17 +182,41 @@ defmodule ClaudiverseServerWeb.NotifyController do
   end
 
   # A mod seat submits an inbox text as a prompt, and a "/" text would run a
-  # command as its user, which the engine refuses; only /compact is run (as a
-  # command, claudiverse-seat 0.8.8). Refused here so the sender hears it:
-  # the seat only logged it, and read busy for 35 min (lorem-orchestrator,
-  # 2026-10-08). A patched seat types the text into its pane, so it is left alone.
-  @inbox_commands ~w(compact)
+  # command as its user, which the engine refuses; only these are run, as
+  # commands. Refused here so the sender hears it: the seat only logged it,
+  # and read busy for 35 min (lorem-orchestrator, 2026-10-08). A patched
+  # seat types the text into its pane, so it is left alone.
+  #   /compact                               claudiverse-seat 0.8.8+
+  #   /mcp reconnect|enable|disable <name>   0.13.0+ (bare /mcp opens a panel
+  #                                          nobody at the seat can answer)
+  @mcp_since {0, 13, 0}
+  @inbox_help "/compact, /mcp reconnect|enable|disable <server|all>"
+
+  # {command, args} when the text is one slash command, else nil.
+  defp inbox_command(content) when is_binary(content) do
+    case Regex.run(~r{\A\s*/([A-Za-z][\w-]*)(?:\s+(.*))?\z}s, content) do
+      [_, command] -> {command, ""}
+      [_, command, args] -> {command, String.trim(args)}
+      _ -> nil
+    end
+  end
+
+  defp inbox_command(_), do: nil
 
   defp slash_refusal(%{client_version: v}, content) when is_binary(v) and is_binary(content) do
     with true <- String.contains?(v, "[claudiverse-mod"),
-         [_, command] <- Regex.run(~r{\A\s*/([A-Za-z][\w-]*)}, content),
-         false <- command in @inbox_commands do
-      "a slash command cannot be sent to a seat; only #{Enum.map_join(@inbox_commands, ", ", &("/" <> &1))} is run (claudiverse-seat 0.8.8+). /#{command} was not delivered"
+         {command, args} <- inbox_command(content) do
+      case {command, mcp_verb?(args)} do
+        {"compact", _} ->
+          nil
+
+        {"mcp", true} ->
+          if mod_version(v) >= @mcp_since, do: nil,
+            else: "/mcp #{args} needs claudiverse-seat 0.13.0+ on the seat (it runs #{mod_label(v)}); restart the seat onto the current mod. Not delivered"
+
+        _ ->
+          "a slash command cannot be sent to a seat; only #{@inbox_help} are run. /#{command}#{if args != "", do: " " <> args} was not delivered"
+      end
     else
       _ -> nil
     end
@@ -151,7 +224,25 @@ defmodule ClaudiverseServerWeb.NotifyController do
 
   defp slash_refusal(_session, _content), do: nil
 
-  defp deliver_send(conn, params, deliver, message_id) do
+  defp mcp_verb?(args), do: Regex.match?(~r/\A(reconnect|enable|disable)\s+\S/, args)
+
+  # "[claudiverse-mod 0.12.4]" -> {0, 12, 4}; a mod that names no version
+  # (before 0.12.1) is {0, 0, 0}.
+  defp mod_version(v) do
+    case Regex.run(~r/\[claudiverse-mod (\d+)\.(\d+)\.(\d+)/, v) do
+      [_ | parts] -> parts |> Enum.map(&String.to_integer/1) |> List.to_tuple()
+      _ -> {0, 0, 0}
+    end
+  end
+
+  defp mod_label(v) do
+    case Regex.run(~r/\[claudiverse-mod ([^\]]+)\]/, v) do
+      [_, ver] -> "claudiverse-seat " <> ver
+      _ -> "a claudiverse-seat older than 0.12.1"
+    end
+  end
+
+  defp deliver_send(conn, params, deliver, message_id, label \\ fn _session, _params, content -> content end) do
     user = conn.assigns.current_user
     content = Map.get(params, "content", "")
 
@@ -168,7 +259,7 @@ defmodule ClaudiverseServerWeb.NotifyController do
             %{status: "refused", error: refusal}
 
           true ->
-            send_reply(deliver.(session.id, content), message_id)
+            send_reply(deliver.(session.id, label.(session, params, content)), message_id)
         end
 
       json(conn, result)
@@ -181,6 +272,7 @@ defmodule ClaudiverseServerWeb.NotifyController do
   defp send_reply({:duplicate, id, reply}, _message_id), do: send_reply(reply, id)
   defp send_reply(:delivered, message_id) when is_binary(message_id), do: %{status: "delivered", message_id: message_id}
   defp send_reply(:delivered, _), do: %{status: "delivered"}
+  defp send_reply({:queued, position, id}, _), do: %{status: "queued", position: position, message_id: id}
   defp send_reply({:held, item}, message_id), do: %{status: "held", message_id: message_id, deliver_at: item["deliver_at"]}
   defp send_reply({:busy, hint}, _), do: %{status: "busy", hint: hint}
   defp send_reply({:error, _}, _), do: %{status: "error", error: "not connected"}
@@ -213,6 +305,34 @@ defmodule ClaudiverseServerWeb.NotifyController do
     else
       :forbidden -> conn |> put_status(:forbidden) |> json(%{error: "held messages are app-only"})
       _ -> conn |> put_status(:not_found) |> json(%{error: "no such held message"})
+    end
+  end
+
+  # DELETE /api/sessions/:id/queue/:item_id — delete an entry of a queue
+  # seat's own queue (a pi seat's Outbox); POST .../steer makes a waiting
+  # follow-up steer the running run. App-only, like the held messages: a
+  # seat must not take back or push forward another sender's prompt.
+  # {status: "requested"} (the seat's next prompt_queue row shows it gone or
+  # steering), "already" (it steers already), "too_late" (it is entering the
+  # run), 404 for an entry the seat does not list, 409 when the seat takes no
+  # inbox items now.
+  def queue_cancel(conn, params), do: on_queue_entry(conn, params, :cancel)
+  def queue_steer(conn, params), do: on_queue_entry(conn, params, :promote)
+
+  defp on_queue_entry(conn, %{"id" => sid, "item_id" => item}, action) do
+    user_id = conn.assigns.current_user.id
+
+    with true <- Accounts.app_powers?(conn.assigns[:token_context]) || :forbidden,
+         %{} = session <- Sessions.get_user_session(user_id, sid) || :not_found,
+         result <- Room.queue_entry(session.id, item, action) do
+      case result do
+        :unknown -> conn |> put_status(:not_found) |> json(%{error: "the seat does not list #{item}"})
+        :not_connected -> conn |> put_status(:conflict) |> json(%{status: "not_connected"})
+        r -> json(conn, %{status: Atom.to_string(r)})
+      end
+    else
+      :forbidden -> conn |> put_status(:forbidden) |> json(%{error: "a seat's queue is app-only"})
+      _ -> conn |> put_status(:not_found) |> json(%{error: "session not found"})
     end
   end
 

@@ -26,6 +26,11 @@ cd "$ROOT"
 COMPOSE=(docker compose -f compose.yml)
 PORT="$(sed -n 's/^PORT=//p' .env | tail -1)"; PORT="${PORT:-4000}"
 DB=/data/claudiverse.db
+# Deploy snapshots go to the ZFS store (an NFS mount from nas.example), not
+# the docker disk: on 2026-10-27 28 copies of the database filled its 216 GB,
+# and the live database shares that disk. The newest BACKUP_KEEP are kept.
+BACKUP_DIR="${BACKUP_DIR:-/MainZFS/claudiverse-db-backups}"
+BACKUP_KEEP="${BACKUP_KEEP:-4}"
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
@@ -64,16 +69,33 @@ status() {
 
 snapshot() {
   local ts; ts="$(date -u +%Y%m%dT%H%MZ)"
-  log "DB snapshot /data/snap-$ts.db (VACUUM INTO, safe beside the live copy)"
+  # 🔴 The folder must be on its own filesystem: with the NFS share unmounted,
+  # docker would create it on the local disk and fill that instead.
+  [ -d "$BACKUP_DIR" ] || die "the backup folder $BACKUP_DIR is not there (is the ZFS share mounted?); deploy --no-snapshot to go without"
+  [ "$(stat -c %d "$BACKUP_DIR")" != "$(stat -c %d /var/lib/docker)" ] \
+    || die "the backup folder $BACKUP_DIR is on the docker disk, not the ZFS share; deploy --no-snapshot to go without"
+  log "DB snapshot $BACKUP_DIR/snap-$ts.db (VACUUM INTO, safe beside the live copy); keeping the newest $BACKUP_KEEP"
   # A one-off container of the new copy's image, on the compose project's own
-  # database volume; the app is not started in it.
-  "${COMPOSE[@]}" run --rm --no-deps -T --quiet-pull --entrypoint sh "server-$1" -c \
-    "sqlite3 $DB \"VACUUM INTO '/data/snap-$ts.db'\" && sqlite3 -readonly /data/snap-$ts.db 'pragma integrity_check'" 2>/dev/null \
-    | grep -qx ok && return 0
+  # database volume and the backup folder; the app is not started in it.
+  "${COMPOSE[@]}" run --rm --no-deps -T --quiet-pull -v "$BACKUP_DIR:/backup" --entrypoint sh "server-$1" -c \
+    "sqlite3 $DB \"VACUUM INTO '/backup/snap-$ts.db'\" && sqlite3 -readonly /backup/snap-$ts.db 'pragma integrity_check'" 2>/dev/null \
+    | grep -qx ok && { prune_snapshots; return 0; }
+  # A failed snapshot is half a file: it goes, so it is never taken for a good one.
+  rm -f "$BACKUP_DIR/snap-$ts.db" "$BACKUP_DIR/snap-$ts.db-journal"
   # Nothing was started on the new image: its slot's tag goes back to the
   # image the standby still runs (deploy's $prev).
   [ -z "${prev:-}" ] || docker tag "$prev" "claudiverse-server:$1"
   die "the snapshot failed its integrity check; nothing deployed"
+}
+
+# The newest $BACKUP_KEEP snapshots stay; older ones go. Only snap-*.db, and
+# newest by NAME (snap-YYYYMMDDTHHMMZ): a copied file's mtime is its copy's.
+prune_snapshots() {
+  local old
+  old="$(ls -1 "$BACKUP_DIR"/snap-*.db 2>/dev/null | sort -r | tail -n +$((BACKUP_KEEP + 1)))"
+  [ -z "$old" ] && return 0
+  log "removing $(echo "$old" | wc -l | tr -d ' ') older snapshot(s): $(echo "$old" | xargs -n1 basename | tr '\n' ' ')"
+  echo "$old" | xargs rm -f
 }
 
 deploy() {

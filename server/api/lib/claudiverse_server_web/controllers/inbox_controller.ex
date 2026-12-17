@@ -156,7 +156,7 @@ defmodule ClaudiverseServerWeb.InboxController do
   defp send_prompts(conn, prompts, _format) do
     conn
     |> put_resp_content_type("text/plain")
-    |> send_resp(200, Enum.join(Enum.map(prompts, &SeatInbox.text/1), "\n\n"))
+    |> send_resp(200, prompts |> Enum.map(&SeatInbox.text/1) |> Enum.filter(&is_binary/1) |> Enum.join("\n\n"))
   end
 
   defp drain do

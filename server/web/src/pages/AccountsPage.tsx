@@ -10,10 +10,13 @@ import {
   type UsageSnapshot,
   type UsageLimit,
 } from "../api/anthropicAuths";
+import { addZaiKey, checkZaiKey, deleteZaiKey, listZaiKeys, type ZaiKey, type ZaiWindow } from "../api/zai";
+import { zaiAccountWindowLabel, zaiEntries, zaiKind, type ZaiEntry } from "../lib/zaiAccounts";
 import { Link } from "react-router-dom";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import FreshSignIn from "../components/FreshSignIn";
 import { isAppOnlyError } from "../lib/appOnly";
+import { poolGroups } from "../lib/anthropicPool";
 import styles from "./AccountsPage.module.css";
 
 const STATUS_CLASS: Record<string, string> = {
@@ -132,6 +135,7 @@ function AuthCard({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isKey = auth.kind === "api_key";
 
   const poll = async () => {
     setBusy(true);
@@ -172,10 +176,12 @@ function AuthCard({
       </div>
 
       <div className={styles.meta}>
-        <span>
-          Token{" "}
-          <span className={styles.metaValue}>{auth.token_valid ? "valid" : "stale"}</span>
-        </span>
+        {!isKey && (
+          <span>
+            Token{" "}
+            <span className={styles.metaValue}>{auth.token_valid ? "valid" : "stale"}</span>
+          </span>
+        )}
         <span>
           Priority <span className={styles.metaValue}>{auth.priority}</span>
         </span>
@@ -194,12 +200,22 @@ function AuthCard({
         <div className={styles.hint}>{auth.cooldown_reason}</div>
       )}
 
-      <Usage usage={auth.usage} checkedAt={auth.usage_checked_at} />
+      {isKey ? (
+        <div className={styles.hint}>
+          {auth.billing === "free"
+            ? "Monthly allowance, resets on the 1st. Billed per token; capped by the spend limit set in the Console."
+            : "Prepaid credit: real money, used only once every subscription is out. Capped by the spend limit set in the Console."}
+        </div>
+      ) : (
+        <Usage usage={auth.usage} checkedAt={auth.usage_checked_at} />
+      )}
 
       <div className={styles.actions}>
-        <button className={styles.button} onClick={poll} disabled={busy}>
-          {busy ? "Checking…" : "Check usage"}
-        </button>
+        {!isKey && (
+          <button className={styles.button} onClick={poll} disabled={busy}>
+            {busy ? "Checking…" : "Check usage"}
+          </button>
+        )}
         <button className={`${styles.button} ${styles.danger}`} onClick={remove} disabled={busy}>
           Remove
         </button>
@@ -320,12 +336,265 @@ function EnrolForm({ onAdded }: { onAdded: () => void }) {
   );
 }
 
+/** "5h" -> "5 hours", "week" -> "Week"; any other window by its own name. */
+function zaiWindowLabel(w: ZaiWindow): string {
+  if (w.window === "5h") return "5 hours";
+  if (w.window === "week") return "Week";
+  if (w.window === "month") return "Month";
+  return w.window;
+}
+
+/** Quota windows as bars: credits used of the limit where the plan gives them, and when each resets. */
+function ZaiWindows({ windows, checkedAt, label }: { windows: ZaiWindow[]; checkedAt: string | null; label: (w: ZaiWindow) => string }) {
+  return (
+    <div className={styles.usage}>
+      {windows.length === 0 && <span className={styles.unknown}>No quota read yet.</span>}
+      {windows.map((w) => (
+        <div key={w.window}>
+          <UsageBar label={label(w)} percent={w.percent ?? undefined} />
+          <div className={styles.meta}>
+            {(w.used !== null || w.limit !== null) && (
+              <span>
+                Credits <span className={styles.metaValue}>{w.used ?? "?"} of {w.limit ?? "?"}</span>
+              </span>
+            )}
+            <span>
+              Resets in <span className={styles.metaValue}>{formatCountdown(w.resets_at)}</span>
+            </span>
+          </div>
+        </div>
+      ))}
+      <div className={styles.meta}>
+        <span>
+          Checked <span className={styles.metaValue}>{formatWhen(checkedAt)}</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A Z.ai Coding Plan key: its plan, each quota window (credits used of the
+ * limit, and when it resets), and why the last check failed if it did. The
+ * server reads it every 5 minutes; the key itself never reaches the page.
+ */
+function ZaiCard({ zai, onChanged }: { zai: ZaiKey; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const act = async (run: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await run();
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = () => {
+    if (!confirm(`Remove the Z.ai key "${zai.label}"? Its seats keep running; only the quota display goes.`)) return;
+    act(() => deleteZaiKey(zai.id));
+  };
+
+  return (
+    <div className={styles.card}>
+      <div className={styles.cardHeader}>
+        <span className={styles.label}>{zai.label}</span>
+        {zai.level && <span className={styles.email}>{zai.level} plan</span>}
+        <span className={styles.spacer} />
+        <span className={`${styles.badge} ${zai.status === "ok" ? styles.available : styles.needsReauth}`}>{zai.status}</span>
+      </div>
+
+      {zai.last_error && <div className={styles.hint}>{zai.last_error}</div>}
+
+      <ZaiWindows windows={zai.windows} checkedAt={zai.checked_at} label={zaiWindowLabel} />
+
+      <div className={styles.actions}>
+        <button className={styles.button} onClick={() => act(() => checkZaiKey(zai.id))} disabled={busy}>
+          {busy ? "Checking…" : "Check usage"}
+        </button>
+        <button className={`${styles.button} ${styles.danger}`} onClick={remove} disabled={busy}>
+          Remove
+        </button>
+      </div>
+
+      {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
+    </div>
+  );
+}
+
+/**
+ * A Mistral account: its API and Vibe allowances once (every credential of it reads the same two), then each
+ * credential (an API key or a Vibe session) as a row with its status, priority and its own actions.
+ */
+function ZaiAccountCard({ entry, onChanged }: { entry: Extract<ZaiEntry, { kind: "account" }>; onChanged: () => void }) {
+  return (
+    <div className={styles.card}>
+      <div className={styles.cardHeader}>
+        <span className={styles.label}>{entry.account}</span>
+        <span className={styles.email}>Mistral</span>
+      </div>
+      <ZaiWindows windows={entry.windows} checkedAt={entry.checkedAt} label={(w) => zaiAccountWindowLabel(w, zaiWindowLabel)} />
+      {entry.keys.map((k) => (
+        <ZaiCredentialRow key={k.id} zai={k} onChanged={onChanged} />
+      ))}
+    </div>
+  );
+}
+
+/** One credential of an account: label, kind, status and priority, with Check usage and Remove. */
+function ZaiCredentialRow({ zai, onChanged }: { zai: ZaiKey; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const act = async (run: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await run();
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const kind = zaiKind(zai) ?? "Credential";
+  const remove = () => {
+    if (!confirm(`Remove the ${kind.toLowerCase()} "${zai.label}"? Its seats keep running; only the quota display goes.`)) return;
+    act(() => deleteZaiKey(zai.id));
+  };
+
+  return (
+    <div className={styles.credentialRow}>
+      <div className={styles.cardHeader}>
+        <span className={styles.label}>{zai.label}</span>
+        <span className={styles.email}>{kind}</span>
+        {typeof zai.priority === "number" && <span className={styles.email}>priority {zai.priority}</span>}
+        <span className={styles.spacer} />
+        <span className={`${styles.badge} ${zai.status === "ok" ? styles.available : styles.needsReauth}`}>{zai.status}</span>
+      </div>
+      {zai.last_error && <div className={styles.hint}>{zai.last_error}</div>}
+      <div className={styles.actions}>
+        <button className={styles.button} onClick={() => act(() => checkZaiKey(zai.id))} disabled={busy}>
+          {busy ? "Checking…" : "Check usage"}
+        </button>
+        <button className={`${styles.button} ${styles.danger}`} onClick={remove} disabled={busy}>
+          Remove
+        </button>
+      </div>
+      {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
+    </div>
+  );
+}
+
+/** Add a Z.ai key: the server checks it against Z.ai before it stores it, encrypted. */
+function ZaiForm({ onAdded }: { onAdded: () => void }) {
+  const [label, setLabel] = useState("");
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await addZaiKey(label.trim(), key.trim());
+      setLabel("");
+      setKey("");
+      onAdded();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={styles.enrol}>
+      <p className={styles.enrolTitle}>Add a Z.ai key</p>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="zai-label">
+          Name
+        </label>
+        <input id="zai-label" className={styles.input} value={label} placeholder="coding plan" onChange={(e) => setLabel(e.target.value)} disabled={busy} />
+      </div>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="zai-key">
+          API key
+        </label>
+        <input id="zai-key" type="password" autoComplete="off" className={styles.input} value={key} onChange={(e) => setKey(e.target.value)} disabled={busy} />
+      </div>
+      <div className={styles.actions}>
+        <button className={styles.button} onClick={add} disabled={busy || !label.trim() || !key.trim()}>
+          {busy ? "Checking…" : "Add key"}
+        </button>
+      </div>
+      {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
+    </div>
+  );
+}
+
+/**
+ * The pool in lease order, split by how each account is paid for: Claude
+ * subscriptions, API keys on a free monthly allowance, API keys on prepaid
+ * credit. An empty group is not shown.
+ */
+function AuthGroups({ auths, onChanged }: { auths: AnthropicAuth[]; onChanged: () => void }) {
+  const groups = poolGroups(auths);
+  const sections = [
+    { key: "subscriptions", title: "Subscriptions", rows: groups.subscriptions, note: null },
+    {
+      key: "free",
+      title: "API keys · free allowance",
+      rows: groups.free,
+      note: "Used by priority among the subscriptions, so the allowance is spent before it resets.",
+    },
+    {
+      key: "credit",
+      title: "API keys · prepaid credit",
+      rows: groups.credit,
+      note: "Used only when every subscription and free key is out.",
+    },
+  ].filter((s) => s.rows.length > 0);
+
+  return (
+    <>
+      {sections.map((s) => (
+        <section key={s.key} aria-label={s.title}>
+          <h2 className={styles.groupTitle}>{s.title}</h2>
+          {s.note && <p className={styles.hint}>{s.note}</p>}
+          <div className={styles.list}>
+            {s.rows.map((a) => (
+              <AuthCard key={a.id} auth={a} onChanged={onChanged} />
+            ))}
+          </div>
+        </section>
+      ))}
+    </>
+  );
+}
+
 export default function AccountsPage() {
   useDocumentTitle("Accounts");
   const [auths, setAuths] = useState<AnthropicAuth[]>([]);
   const [vaultConfigured, setVaultConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [zai, setZai] = useState<ZaiKey[]>([]);
+
+  const loadZai = useCallback(async () => {
+    try {
+      setZai((await listZaiKeys()).keys);
+    } catch {
+      setZai([]);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -342,7 +611,8 @@ export default function AccountsPage() {
 
   useEffect(() => {
     load();
-  }, [load]);
+    loadZai();
+  }, [load, loadZai]);
 
   return (
     <div className={styles.page}>
@@ -372,14 +642,32 @@ export default function AccountsPage() {
       ) : auths.length === 0 ? (
         <p className={styles.empty}>No accounts yet.</p>
       ) : (
-        <div className={styles.list}>
-          {auths.map((a) => (
-            <AuthCard key={a.id} auth={a} onChanged={load} />
-          ))}
-        </div>
+        <AuthGroups auths={auths} onChanged={load} />
       )}
 
       <EnrolForm onAdded={load} />
+
+      <div className={styles.header}>
+        <h2 className={styles.title}>Z.ai Coding Plan</h2>
+      </div>
+      <p className={styles.subtitle}>
+        The GLM seats (pi) run on this plan. Every seat shares its 5-hour and weekly credits; when either runs out, all
+        of them stop until it resets.
+      </p>
+      {zai.length === 0 ? (
+        <p className={styles.empty}>No Z.ai key yet.</p>
+      ) : (
+        <div className={styles.list}>
+          {zaiEntries(zai).map((e) =>
+            e.kind === "single" ? (
+              <ZaiCard key={e.key.id} zai={e.key} onChanged={loadZai} />
+            ) : (
+              <ZaiAccountCard key={`account:${e.account}`} entry={e} onChanged={loadZai} />
+            ),
+          )}
+        </div>
+      )}
+      <ZaiForm onAdded={loadZai} />
     </div>
   );
 }

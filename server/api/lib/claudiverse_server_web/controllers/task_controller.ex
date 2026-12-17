@@ -174,7 +174,10 @@ defmodule ClaudiverseServerWeb.TaskController do
   end
 
   def supersede(conn, %{"id" => id} = p) do
-    case Tasks.supersede(to_int(id), to_int(p["superseded_by"]), p["actor"]) do
+    # A missing superseded_by is nil, never 0: to_int(nil) is 0, which passed
+    # the "required" check and then failed the foreign key with a 500
+    # (lorem-admin, #2443, 2026-11-06).
+    case Tasks.supersede(to_int(id), optional_int(p["superseded_by"]), p["actor"]) do
       {:ok, t} ->
         json(conn, %{ok: true, task: task_json(t)})
 
@@ -189,6 +192,11 @@ defmodule ClaudiverseServerWeb.TaskController do
           error: "superseded_by is required",
           why: "a retirement with no replacement named cannot be told apart from an abandonment"
         })
+
+      {:error, :no_such_replacement} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{ok: false, error: "superseded_by names no task", superseded_by: p["superseded_by"]})
 
       {:error, :no_such_task} ->
         not_found(conn, id)
@@ -278,6 +286,9 @@ defmodule ClaudiverseServerWeb.TaskController do
   defp exclude_ids(_), do: []
 
   defp to_int(v) when is_integer(v), do: v
+
+  defp optional_int(v) when v in [nil, ""], do: nil
+  defp optional_int(v), do: to_int(v)
 
   defp to_int(v) do
     case Integer.parse(to_string(v)) do

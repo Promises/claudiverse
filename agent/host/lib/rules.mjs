@@ -14,6 +14,7 @@
 // answering; the timeout turns the wait into a refusal that says what to do.
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 export const MODES = ["default", "acceptEdits", "plan", "auto"]; // never bypassPermissions/dontAsk
@@ -108,7 +109,10 @@ export function defaultTitle(dir) {
 // Validate a spawn request; returns the normalised arguments or throws.
 // `piOffered`: this machine's config has a `pi` section (piRuntime), so an app
 // may ask for runtime "pi".
-export async function checkSpawn(args, roots, ms, piOffered = false) {
+// `pi`: this machine's pi runtime (piRuntime), or null when it offers none.
+// (true, from older callers and tests, offers pi with no model choice.)
+export async function checkSpawn(args, roots, ms, pi = null) {
+  const piOffered = Boolean(pi);
   const mode = args?.mode ?? "auto";
   if (!MODES.includes(mode)) throw new Refusal("bad_request", `mode must be one of ${MODES.join(", ")}`);
   if (typeof args?.path !== "string" || !args.path) throw new Refusal("bad_request", "path is required");
@@ -124,32 +128,52 @@ export async function checkSpawn(args, roots, ms, piOffered = false) {
   // The model and pooling an app may choose (spawnChoices); null is the
   // machine's default: Claude Code's own model, the runtime's pooling.
   const model = args.model == null || args.model === "" ? null : args.model;
-  if (model !== null && !(typeof model === "string" && MODEL.test(model))) throw new Refusal("bad_request", "model must be a model name");
+  // A pi model id has a provider in front ("zai/glm-5.3-flash"); it is then
+  // checked against the machine's list below.
+  if (model !== null && !(typeof model === "string" && (args.runtime === "pi" ? PI_MODEL : MODEL).test(model))) throw new Refusal("bad_request", "model must be a model name");
   const pooled = args.pooled ?? null;
   if (pooled !== null && typeof pooled !== "boolean") throw new Refusal("bad_request", "pooled must be true or false");
 
-  // runtime "pi": the panic seat (cv-spawn --runtime pi) on this machine's own
-  // pi model, its writes limited to `write` (folders inside the roots; default
-  // the seat's folder). Nothing Claude-only applies to it.
+  // runtime "pi": cv-spawn --runtime pi on one of this machine's pi models
+  // (its config's pi.models; default pi.model), at a thinking level
+  // (`effort`), its writes limited to `write` (folders inside the roots;
+  // default the seat's folder). Nothing Claude-only applies to it.
   const runtime = args.runtime == null || args.runtime === "" ? null : args.runtime;
   if (runtime !== null && !["claude", "pi"].includes(runtime)) throw new Refusal("bad_request", "runtime must be claude or pi");
   if (runtime === "pi" && !piOffered) throw new Refusal("not_allowed", "this machine does not offer pi seats (no pi section in its config)");
-  const pi = runtime === "pi";
-  if (args.write != null && !pi) throw new Refusal("bad_request", "write is for runtime pi");
-  if (pi) {
+  const isPi = runtime === "pi";
+  if (args.write != null && !isPi) throw new Refusal("bad_request", "write is for runtime pi");
+  const effort = args.effort == null || args.effort === "" ? null : args.effort;
+  if (effort !== null && !isPi) throw new Refusal("bad_request", "effort is for runtime pi");
+  const systemPromptName = args.system_prompt == null || args.system_prompt === "" ? null : args.system_prompt;
+  if (systemPromptName !== null && !isPi) throw new Refusal("bad_request", "system_prompt is for runtime pi");
+  if (isPi) {
     if (mode !== "auto") throw new Refusal("bad_request", "a pi seat has no permission modes; its limit is write");
-    if (model !== null) throw new Refusal("bad_request", "a pi seat runs this machine's pi model; model cannot be chosen");
+    const models = (typeof pi === "object" && pi?.models ? pi.models : []).map((m) => m.id);
+    if (model !== null && !models.includes(model))
+      throw new Refusal("bad_request", models.length ? `model must be one of this machine's pi models: ${models.join(", ")}` : "a pi seat runs this machine's pi model; model cannot be chosen");
+    if (effort !== null && !PI_EFFORTS.includes(effort)) throw new Refusal("bad_request", `effort must be one of ${PI_EFFORTS.join(", ")}`);
     if (pooled !== null) throw new Refusal("bad_request", "a pi seat uses no Anthropic account; pooled does not apply");
+  }
+  // Checked against the folder as it is NOW, never a list kept from the start
+  // or the join: prompts are added and removed while the agent runs.
+  let systemPrompt = null;
+  if (systemPromptName !== null) {
+    const dir = typeof pi === "object" ? pi?.systemPromptsDir : null;
+    const names = dir ? await listSystemPrompts(dir, ms) : [];
+    if (!names.includes(systemPromptName))
+      throw new Refusal("bad_request", `system_prompt must be one of this machine's prompts: ${names.join(", ") || "(none)"}`);
+    systemPrompt = systemPromptPath(dir, systemPromptName);
   }
   const write = args.write ?? null;
   if (write !== null && !(Array.isArray(write) && write.length >= 1 && write.length <= MAX_WRITE && write.every((w) => typeof w === "string" && w)))
     throw new Refusal("bad_request", `write must be a list of 1-${MAX_WRITE} folders`);
 
   const dir = await resolveInRoots(args.path, roots, ms);
-  const writes = pi ? (write ? await Promise.all(write.map((w) => resolveInRoots(w, roots, ms))) : [dir]) : null;
+  const writes = isPi ? (write ? await Promise.all(write.map((w) => resolveInRoots(w, roots, ms))) : [dir]) : null;
   // cv-spawn takes them as one colon-separated list.
   if (writes?.some((w) => w.includes(":"))) throw new Refusal("bad_request", "a write folder's path cannot contain ':'");
-  return { dir, title: title ?? defaultTitle(dir), mode, prompt, model, pooled, runtime: pi ? "pi" : null, writes };
+  return { dir, title: title ?? defaultTitle(dir), mode, prompt, model, pooled, runtime: isPi ? "pi" : null, writes, effort, systemPrompt };
 }
 
 // Validate a resume request: a spawn (same folder, mode and title rules) plus
@@ -244,6 +268,8 @@ export async function removeRoot(config, dir, ms) {
 
 const MODEL = /^[A-Za-z0-9._:\[\]-]{1,100}$/;
 const PI_MODEL = /^[A-Za-z0-9._:\/-]{1,200}$/; // "remote-ollama/orcarouter/Qwen3.8-27B-Uncensored:q8_0"
+// pi's thinking levels (--thinking); pi clamps one to what the model has.
+export const PI_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_WRITE = 8;
 export const RUNTIME = /^[A-Za-z0-9.+_-]{1,64}$/; // "stock+mod"
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -287,20 +313,38 @@ export function spawnRuntime(cfg) {
 // pool-only runtime has no Claude login of its own: its seats always use the
 // server's pool. `runtime` and `version` (the Claude Code build it pins) say
 // what a plain seat, or a restarted one, runs here now.
-// `pi`: this machine offers pi seats too (runtime "pi" and `write`).
-export function spawnChoices(rt, version = null, pi = false) {
-  return { options: pi ? ["model", "pooled", "runtime", "write"] : ["model", "pooled"], pool_only: rt?.poolOnly === true,
+// `pi`: this machine offers pi seats too (runtime "pi" and `write`); given
+// its pi runtime (piRuntime), also what a pi seat may pick: `pi.models`
+// ({id, label}, the default first), `pi.efforts` (pi's thinking levels) and
+// `pi.system_prompts` (`systemPrompts`: listSystemPrompts of its folder, read
+// by the caller at the join, so it is the folder's list at that moment).
+export function spawnChoices(rt, version = null, pi = false, systemPrompts = []) {
+  const piRt = typeof pi === "object" && pi ? pi : null;
+  return { options: pi ? ["model", "pooled", "runtime", "write", ...(piRt ? ["effort", "system_prompt"] : [])] : ["model", "pooled"], pool_only: rt?.poolOnly === true,
            pooled: rt?.pooled === true, runtime: rt?.name ?? null, version: typeof version === "string" ? version : null,
-           runtimes: pi ? ["claude", "pi"] : ["claude"] };
+           runtimes: pi ? ["claude", "pi"] : ["claude"],
+           ...(piRt ? { pi: { models: piRt.models, default_model: piRt.model, efforts: PI_EFFORTS, system_prompts: [...systemPrompts] } } : {}) };
 }
 
 // This machine's pi seats, from its config's `pi` section, or null when it
-// offers none: the pi binary, the model it runs (a pi model id, e.g.
-// "remote-ollama/<model>"), the router that switches thinking on and off per
-// run (router_url, router_model; optional), and the fleet its seats join
-// (default "panic", whose seats are never auto-restarted). A malformed section
-// is a config error, not a silent "no pi".
-export function piRuntime(cfg) {
+// offers none: the pi binary, the model it runs by default (a pi model id,
+// e.g. "remote-ollama/<model>" or "zai/glm-5.3-flash"), the models an app may
+// pick (`models`: ids or {id, label}; the default is always among them,
+// first), the router that switches thinking on and off per run (router_url,
+// router_model; optional), the fleet its seats join (default "panic", whose
+// seats are never auto-restarted), how many pi seats may run here at once
+// (`max_seats`, default 1: cv-spawn's CV_SPAWN_PI_MAX, for a model host that
+// holds one big local model; a hosted API model needs no such limit), the MCP
+// configs every pi seat here gets (`mcp`, absolute paths, cv-spawn --mcp:
+// Playwright on the M5), and the folders every one may write besides its own
+// (`writes`, absolute; Playwright's browser launch writes a marker into
+// ~/Library/Caches/ms-playwright/b). Both come from this config only, never
+// from an app. `system_prompts_dir` (absolute, or ~/…; default
+// ~/.config/claudiverse/pi/system-prompts): the folder whose <name>.md files a
+// pi seat may be started with in place of pi's own system prompt
+// (listSystemPrompts); a folder that does not exist offers none.
+// A malformed section is a config error, not a silent "no pi".
+export function piRuntime(cfg, home = os.homedir()) {
   const p = cfg.pi;
   if (p == null) return null;
   if (typeof p.bin !== "string" || !path.isAbsolute(p.bin)) throw new Error("pi.bin must be an absolute path");
@@ -308,17 +352,94 @@ export function piRuntime(cfg) {
   if (p.router_url != null && !(typeof p.router_url === "string" && /^https?:\/\/[^\s]+$/.test(p.router_url))) throw new Error("pi.router_url must be an http(s) URL");
   if (p.router_model != null && !(typeof p.router_model === "string" && PI_MODEL.test(p.router_model))) throw new Error("pi.router_model must be a model name");
   if (p.fleet != null && !(typeof p.fleet === "string" && TITLE.test(p.fleet))) throw new Error("pi.fleet must be 1-64 of A-Z a-z 0-9 . _ -");
-  return { bin: p.bin, model: p.model, routerUrl: p.router_url ?? null, routerModel: p.router_model ?? null, fleet: p.fleet ?? "panic" };
+  if (p.max_seats != null && !(Number.isInteger(p.max_seats) && p.max_seats >= 1 && p.max_seats <= 32)) throw new Error("pi.max_seats must be 1-32");
+  if (p.models != null && !Array.isArray(p.models)) throw new Error("pi.models must be a list");
+  const promptsDir = p.system_prompts_dir == null ? path.join(home, DEFAULT_SYSTEM_PROMPTS_DIR)
+    : typeof p.system_prompts_dir === "string" && p.system_prompts_dir.startsWith("~/") ? path.join(home, p.system_prompts_dir.slice(2))
+    : p.system_prompts_dir;
+  if (typeof promptsDir !== "string" || !path.isAbsolute(promptsDir)) throw new Error("pi.system_prompts_dir must be an absolute path");
+  for (const k of ["mcp", "writes"])
+    if (p[k] != null && !(Array.isArray(p[k]) && p[k].every((v) => typeof v === "string" && path.isAbsolute(v) && !v.includes(":"))))
+      throw new Error(`pi.${k} must be a list of absolute paths`);
+  const models = (p.models ?? []).map((m) => {
+    const id = typeof m === "string" ? m : m?.id;
+    const label = typeof m === "string" ? m : m?.label ?? m?.id;
+    if (typeof id !== "string" || !PI_MODEL.test(id)) throw new Error("pi.models: each is a pi model id, or {id, label}");
+    if (typeof label !== "string" || !label.trim() || label.length > 60) throw new Error("pi.models: a label is 1-60 characters");
+    return { id, label };
+  });
+  const def = models.find((m) => m.id === p.model) ?? { id: p.model, label: p.model };
+  return { bin: p.bin, model: p.model, routerUrl: p.router_url ?? null, routerModel: p.router_model ?? null, fleet: p.fleet ?? "panic",
+           maxSeats: p.max_seats ?? 1, models: [def, ...models.filter((m) => m.id !== p.model)],
+           mcp: p.mcp ?? [], writes: p.writes ?? [], systemPromptsDir: path.normalize(promptsDir) };
+}
+
+// --- pi system prompts ------------------------------------------------------------
+//
+// A prompt is a file <name>.md directly in the machine's system_prompts_dir;
+// its name is the stem. Not a dotfile, not in a subfolder, not a symlink to
+// anything outside the folder, not empty (pi reads an empty --system-prompt as
+// "none given" and runs its own), at most MAX_SYSTEM_PROMPT_BYTES. Anything
+// else is left out of the list, never an error.
+const DEFAULT_SYSTEM_PROMPTS_DIR = ".config/claudiverse/pi/system-prompts";
+export const SYSTEM_PROMPT_NAME = /^(?!\.)[A-Za-z0-9._-]{1,64}$/;
+export const MAX_SYSTEM_PROMPT_BYTES = 64 * 1024;
+
+export const systemPromptPath = (dir, name) => path.join(dir, `${name}.md`);
+
+// The prompt names in `dir`, sorted; [] when the folder does not exist. Read
+// fresh on every call (async and timed, as every filesystem call here):
+// a held folder is a not_permitted Refusal, like any other read.
+export async function listSystemPrompts(dir, ms) {
+  let realDir;
+  let entries;
+  try {
+    realDir = await timed(fsp.realpath(dir), dir, ms);
+    entries = await timed(fsp.readdir(realDir, { withFileTypes: true }), dir, ms);
+  } catch (e) {
+    if (e instanceof Refusal) throw e;
+    if (e.code === "ENOENT" || e.code === "ENOTDIR") return [];
+    throw e;
+  }
+  const inside = (p) => p.startsWith(realDir.endsWith(path.sep) ? realDir : realDir + path.sep);
+  const names = [];
+  for (const d of entries) {
+    if (!d.name.endsWith(".md")) continue;
+    const name = d.name.slice(0, -3);
+    if (!SYSTEM_PROMPT_NAME.test(name) || !(d.isFile() || d.isSymbolicLink())) continue;
+    const file = path.join(realDir, d.name);
+    try {
+      if (d.isSymbolicLink() && !inside(await timed(fsp.realpath(file), file, ms))) continue;
+      const st = await timed(fsp.stat(file), file, ms);
+      if (st.isFile() && st.size > 0 && st.size <= MAX_SYSTEM_PROMPT_BYTES) names.push(name);
+    } catch (e) {
+      if (e instanceof Refusal) throw e;
+      /* gone meanwhile, or a dangling link: not offered */
+    }
+  }
+  return names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 // cv-spawn flags for a pi seat (checkSpawn's `writes`), and the environment
 // that carries its router settings to cv-spawn.
-export function piFlags(pi, { writes }) {
-  return ["--runtime", "pi", "--origin", "spawn", "--fleet", pi.fleet, "--model", pi.model, "--write", writes.join(":")];
+// `model`, `effort` and `systemPrompt` (the prompt file's absolute path) as
+// checkSpawn passed them (null: the default model, no thinking level, pi's
+// own system prompt).
+export function piFlags(pi, { writes, model = null, effort = null, systemPrompt = null }) {
+  const all = [...writes, ...(pi.writes ?? []).filter((w) => !writes.includes(w))];
+  return ["--runtime", "pi", "--origin", "spawn", "--fleet", pi.fleet, "--model", model ?? pi.model,
+          ...(effort ? ["--effort", effort] : []), ...(systemPrompt ? ["--system-prompt-file", systemPrompt] : []),
+          ...(pi.mcp ?? []).flatMap((m) => ["--mcp", m]), "--write", all.join(":")];
 }
-export function piEnv(pi) {
-  return { ...(pi.routerUrl ? { CLAUDIVERSE_PI_ROUTER_URL: pi.routerUrl } : {}),
-           ...(pi.routerModel ? { CLAUDIVERSE_PI_ROUTER_MODEL: pi.routerModel } : {}) };
+// The router (thinking on or off per run) is for a LOCAL model, the Qwen it
+// was built for (pi's own "off" does nothing on Qwen 3.x): a hosted model
+// keeps the thinking level the seat was started with.
+const LOCAL_PI_MODEL = /^(remote-)?ollama\//;
+export function piEnv(pi, model = null) {
+  const router = LOCAL_PI_MODEL.test(model ?? pi.model);
+  return { ...(router && pi.routerUrl ? { CLAUDIVERSE_PI_ROUTER_URL: pi.routerUrl } : {}),
+           ...(router && pi.routerModel ? { CLAUDIVERSE_PI_ROUTER_MODEL: pi.routerModel } : {}),
+           CV_SPAWN_PI_MAX: String(pi.maxSeats ?? 1) };
 }
 
 // cv-spawn's flags for a plain spawn on runtime `rt` (null: no spawn_runtime):

@@ -220,3 +220,11 @@ Keep `CV_VAULT_KEY` and `SECRET_KEY_BASE` unchanged across upgrades. A new
 - `server/api/lib/claudiverse_server/release.ex`
 - `server/api/lib/claudiverse_server/setup.ex`
 - `server/api/lib/claudiverse_server_web/controllers/health_controller.ex`
+
+### Skipping the DB snapshot
+
+`./deploy/bluegreen.sh deploy --no-snapshot` skips the pre-deploy `VACUUM INTO`
+backup. Use it only when the previous deploy went green **minutes** ago — the
+point of the snapshot is a restorable state before schema/data changes, and a
+deploy that just validated leaves one already. For anything else (schema
+migrations, first deploy of the day, an uncertain tree) keep the snapshot.

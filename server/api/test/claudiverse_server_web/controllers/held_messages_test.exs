@@ -183,6 +183,12 @@ defmodule ClaudiverseServerWeb.HeldMessagesTest do
     assert held_ids(ctx) == [id]
     idle(ctx)
     assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "survive me"}}, 1_000
+    # The Room forwards the prompt, then marks it delivered in the same
+    # callback: a call to it returns only once the mark is written. Read
+    # straight after the receive, the row was still "held" (1 run in 3,
+    # 2026-11-27).
+    [{room, _}] = Registry.lookup(ClaudiverseServer.Sessions.Registry, ctx.session.id)
+    :sys.get_state(room)
     assert [] = HeldMessages.held(ctx.session.id)
   end
 end

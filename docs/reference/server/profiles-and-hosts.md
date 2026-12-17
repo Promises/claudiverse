@@ -238,6 +238,15 @@ Every 60 s, for each user with it on (their own setting, or any fleet's override
 
 Never more than one batch runs: a pass while one does starts nothing. A machine that refuses (`refused`, `max_seats`, `not_restarted`, at its plan or its restart) or fails a restart is left alone for 5 minutes, doubling to an hour, and clear again after a batch that went through. A refusal about one seat only (`not_found`, `not_allowed`) backs off that seat, for the hour, and not its machine, so the machine's other seats still move. A seat the job restarted is not restarted by it again for an hour, so one that comes back still outdated (its machine's runtime not what it reports) is not restarted in a loop. These are memory only: a server restart forgets them.
 
+### Safe reboot
+
+`Reboots` is the server's side of the host agent's safe reboot (agent 0.23.0, see its [Safe reboot](../host-agent/safe-reboot.md)): the machine writes down every seat and `cv-runner` slot it runs, and brings them back after a reboot, each seat on its own conversation, unpaced and adopted into no profile. The list (with the runners' environment) never leaves the machine; the server sees titles, flags and the names of options.
+
+- **Prepare reboot** (`POST /api/hosts/:host/prepare_reboot`): the agent writes its *prepared* list and answers its summary. After the reboot it reopens that list by itself, BEFORE it connects; its join then carries the outcome (`reboot.last_reopen`), and the seats it reopened are in the join's `live_seats`, so the autostart the join triggers finds them running and does not start them again.
+- **An unexpected reboot** (or a power loss): the agent's *rolling* list, taken every minute, is only offered, as `reboot.recoverable` in its join. Nothing comes back until the operator asks (`POST /api/hosts/:host/reopen_seats`). While that reopen runs, autostart leaves its titles alone (it asks `Reboots.reopening/2` before each start); the agent refuses a title that already runs, or is being started, either way.
+
+Whichever way a reopen's outcome arrives (the reply to `reopen_seats`, or `last_reopen` in a join or a `reboot_status` push, which repeat it), each seat that was mid-turn when the list was taken and came back on its conversation (`busy`, `resumed`, `outcome: started`) gets ONE `continue` through auto-resume, once a running row with its title and conversation is idle (reject-busy delivery, as after a server restart). Once per reopen: `machines.last_reopen_id` records the reopen acted on, so a repeat does nothing, on either copy and across server restarts. A reopen older than `AutoResume.reboot_timeout_s` (30 min) is not acted on, and a seat not back and idle within it is given up and logged (`[auto_resume] <title>: no continue after its machine's reboot`).
+
 ## Configuration
 
 There are no environment variables. These Application config keys are read at call time with `Application.get_env(:claudiverse_server, key, default)`; none of them is set in `config/*.exs`, so the defaults apply unless you add them (the tests override them).
@@ -248,6 +257,9 @@ There are no environment variables. These Application config keys are read at ca
 | `host_spawn_timeout_ms` | `120_000` | How long the server waits for the agent to reply to `spawn`, `resume` or `start_profile`. |
 | `host_adopt_timeout_ms` | `30_000` | After the agent replies, how long the server polls (every 500 ms) for the new seat's row to register. If none appears, `started_as` / `resumed_as` is null. |
 | `restart_register_ms` | `90_000` | After a restart, how long the server polls (every second) for the seat's row to register again. If none does, the outcome is `failed` with `not_registered`. |
+| `reboot_prepare_timeout_ms` | `60_000` | How long the server waits for the agent's `prepare_reboot`. |
+| `reboot_reopen_timeout_ms` | `900_000` | How long a reopen waits for the agent's `reopen_seats` (seats four at a time, 5 s each, then runners 3 s each). |
+| `AutoResume` `reboot_timeout_s` | `1800` | How long after a reopen a mid-turn seat may still get its `continue`. |
 
 Other fixed values in the code: ordinary requests (`ls`, `stop`, `add_root`, `remove_root`) wait 10 s; `locate_seat` 15 s; `release_seat` 30 s; `set_mode` 15 s. A profile's `starting` status expires after 180 s; autostart skips profiles that failed in the last 600 s.
 
@@ -270,6 +282,7 @@ Join payload (all optional; anything of the wrong type is dropped):
 | `runtimes` | list of `{"name", "version", "mod_version"}` | runtimes a profile may choose; entries without a string `name` are dropped. `mod_version` (agent 0.16.0): the version in that runtime's checkout's mod `plugin.json`; null for a runtime without a mod, or a non-string |
 | `mcp` | list of strings | MCP catalog names a profile may choose |
 | `live_seats` | list of strings | agent 0.12+: the tmux sessions on the machine with a Claude Code process in their pane, at this join. Autostart uses it to start a profile whose row is a leftover (see "Profiles"). Absent when the agent is older or tmux could not say. |
+| `reboot` | object | agent 0.23+: `{"recoverable", "prepared", "last_reopen", "reopening"}`, each null or an object (see "Safe reboot"); kept as the host's `reboot` in `GET /api/hosts`. |
 
 Events:
 
@@ -277,6 +290,7 @@ Events:
 |---|---|---|
 | server to agent | `request` | `{"request_id", "op", "args"}` |
 | agent to server | `reply` | `{"request_id", "ok": true, "result": {...}}` or `{"request_id", "ok": false, "code", "error"}`; a refusal may carry extra keys (an `outside_roots` refusal also carries `path`) |
+| agent to server | `reboot_status` | agent 0.23+: the join's `reboot`, whenever it changes (a prepare, a reopen). Replaces the host's `reboot`, is announced as `host_reboot`, and a new `last_reopen` is acted on. |
 | agent to server | `seat_modes` | `{"modes": {"<title>": "<mode>"}}` : the permission modes the agent read from its running seats' footers (a mod seat does not report its own). Applied only to this host's running non-proxy seats with that exact title; modes must be one of `default`, `acceptEdits`, `plan`, `auto` |
 
 A reply to an unknown or already-expired `request_id` is ignored. Other incoming events are ignored.
@@ -293,6 +307,8 @@ Join `operator:events` with an `app` or `super` (or any non-host) token. Host to
 | `host_spawn` | `{"spawn_id", "host", "op": "spawn"\|"resume", "title", "ok", "error", "started_as"}`; for resume also `"session_id"` (the row resumed) and `"resumed_as"` (the row the running seat registered, or null) instead of `started_as`. `error` is `"<code>: <message>"`, `"timeout"` or `"offline"` when `ok` is false |
 | `seat_restart` | One seat's restart: `{"restart_id", "batch_id" (null alone), "session_id" (the old row), "title", "host", "outcome": started\|restarted\|adopted\|skipped\|failed, "reason", "reason_code", "old_version", "new_version", "new_session_id" (the row it registered, null if not within 90 s), "killed", "note"}`. `started` comes first, then one final event. `"origin"`: `manual` (the app's button, the API) or `auto` (AutoRestart.Job, always in a batch). |
 | `restart_batch` | `{"batch_id", "host" (null for every machine), "state": started\|done, "total", "counts": {"restarted", "adopted", "skipped", "failed"}, "origin": manual\|auto}` |
+| `host_reboot` | `{"host", "reboot"}`: what a machine reports of its safe reboot changed. |
+| `host_reopen` | `{"reopen_id", "host", "state": started\|done, "ok", "error", "result"}`: a reopen asked for with `reopen_seats` (`result` as below); also once, with `reopen_id` null, for a reopen a machine did by itself after a prepared reboot. |
 | `profile` | `{"op", "profile"}` where `profile` is the profile as `GET /api/profiles` lists it. `op` is one of `created`, `updated`, `deleted` (profile is then only `{id, name}`), `start`, `stopped`, `renamed` |
 
 The channel also carries `runner` and `pool` events, covered in other pages. Start outcomes for a profile are `profile` events with `op: "start"`: first with status `starting`, later with `running`, `failed` and so on.
@@ -376,6 +392,16 @@ A plan entry (`seat`, each of `seats`):
 
 `action` is `restart`, `adopt` (a plain-terminal seat) or `skip`, with `reason` (a sentence) and `reason_code`: `busy`, `background`, `question`, `permission`, `recent_activity`, `runner`, `self`, `excluded`, `fleet`, `paused`, `protected`, `up_to_date`, `no_target` and `not_claude_code` (auto-restart only), `not_running`, `no_machine`, `offline`, `not_found`, `not_allowed` (the machine may not restart this seat), `max_seats`, `refused`; and after the stop, `not_restarted` (the machine could not start it again, twice: `reason` has the command that resumes it by hand, and its row is ended) or `not_registered`. `launch` (names, never values) is there for a seat its machine looked at. An agent older than 0.14 gives `refused`, saying to update it.
 
+### HTTP: safe reboot
+
+App or super token only (403 `rebooting machines is app-only`). An offline machine is 504.
+
+| Method and path | Behaviour |
+|---|---|
+| `POST /hosts/:host/prepare_reboot` | The machine writes down what runs. 200 `{"kind", "taken_at", "checked_at", "boot_time", "seats": [{"title", "busy", "dir", "session_id", "mode", "fleet", "origin", "profile_id", "terminal", "argv", "env", "dropped"}], "runners": [{"slot", "tmux", "cwd", "env"}], "excluded": [{"title", "reason"}], "workers", "others"}` (`argv`, `env`: names only; `others`: tmux sessions that will not come back). 409 from an agent before 0.23. |
+| `GET /hosts/:host/reboot` | 200 `{"host", "online", "reboot"}`: what the machine's join or last push reported. `recoverable`: `{"kind", "taken_at", "checked_at", "boot_time", "seats": [{"title", "busy"}], "runners": [{"slot"}], "busy"}`. |
+| `POST /hosts/:host/reopen_seats` | Reopen the recoverable list. 202 `{"reopen_id"}`, then `host_reopen` with `result`: `{"id", "kind", "taken_at", "reopened_at", "seats": [{"title", "session_id", "busy", "resumed", "outcome": started\|skipped\|failed, "code", "reason"}], "runners": [{"slot", "tmux", "outcome", "code", "reason"}], "counts"}`. 404 when the machine offers nothing; 409 while a reopen of it runs. |
+
 ### HTTP: adopt
 
 Both app or super token only (403 `adopting seats is app-only`); 404 `Not found` for a session that is not the user's.
@@ -429,6 +455,7 @@ Both app or super token only (403 `adopting seats is app-only`); 404 `Not found`
 - `server/api/lib/claudiverse_server/profiles.ex`
 - `server/api/lib/claudiverse_server/profiles/profile.ex`
 - `server/api/lib/claudiverse_server/adopt.ex`
+- `server/api/lib/claudiverse_server/reboots.ex`, `server/api/lib/claudiverse_server_web/controllers/reboot_controller.ex`
 - `server/api/lib/claudiverse_server_web/channels/host_channel.ex`
 - `server/api/lib/claudiverse_server_web/channels/operator_channel.ex`
 - `server/api/lib/claudiverse_server_web/channels/user_socket.ex`
@@ -437,4 +464,4 @@ Both app or super token only (403 `adopting seats is app-only`); 404 `Not found`
 - `server/api/lib/claudiverse_server_web/controllers/adopt_controller.ex`
 - `server/api/lib/claudiverse_server/accounts.ex` (host tokens, token powers)
 - `server/api/lib/claudiverse_server/notifications/router.ex` (rename)
-- `server/api/test/claudiverse_server_web/host_test.exs`, `profile_test.exs`, `adopt_test.exs`
+- `server/api/test/claudiverse_server_web/host_test.exs`, `profile_test.exs`, `adopt_test.exs`, `reboot_test.exs`

@@ -6,6 +6,12 @@ defmodule ClaudiverseServerWeb.OperatorChannel do
   `operator:human_requests` — seats asking for a human:
     "human_request"           the request object (also re-sent when updated)
     "human_request_resolved"  %{"id", "session_id"}
+  and seats asking to write to a Trello board (Trello.WriteAccess):
+    "trello_write_request"          the request (also re-sent when the seat
+                                    asks again): approve or deny it with
+                                    POST /api/trello/write_requests/:id/approve|deny
+    "trello_write_request_decided"  the request, now "approved" or "denied"
+    "trello_write_grant_revoked"    %{"id", "seat_title", "board"}
 
   `operator:events` — operator-facing events in general:
     "host_spawn"              %{"spawn_id", "host", "title", "ok", "error", "op", ...}
@@ -21,6 +27,11 @@ defmodule ClaudiverseServerWeb.OperatorChannel do
                               GET /api/anthropic_auths
     "profile"                 %{"op" => created|updated|deleted|start|stopped,
                               "profile" => as GET /api/profiles lists it}
+    "host_reboot"             %{"host", "reboot"}: what a machine reports of its
+                              safe reboot changed (Reboots)
+    "host_reopen"             %{"reopen_id", "host", "state" => started|done,
+                              "ok", "error", "result"}: a reopen of a machine's
+                              seats after a reboot (Reboots)
   """
   use Phoenix.Channel
 
@@ -36,19 +47,20 @@ defmodule ClaudiverseServerWeb.OperatorChannel do
 
       topic == "operator:human_requests" ->
         Phoenix.PubSub.subscribe(ClaudiverseServer.PubSub, HumanRequests.topic(user_id))
-        {:ok, socket}
+        {:ok, ClaudiverseServerWeb.NodeInfo.reply(), socket}
 
       topic == "operator:events" ->
         Phoenix.PubSub.subscribe(ClaudiverseServer.PubSub, Hosts.events_topic(user_id))
         Phoenix.PubSub.subscribe(ClaudiverseServer.PubSub, ClaudiverseServer.AnthropicAuths.pool_topic())
-        {:ok, socket}
+        {:ok, ClaudiverseServerWeb.NodeInfo.reply(), socket}
 
       true ->
         {:error, %{reason: "unknown topic"}}
     end
   end
 
-  @events ~w(human_request human_request_resolved host_spawn host runner profile pool seat_restart restart_batch)
+  @events ~w(human_request human_request_resolved trello_write_request trello_write_request_decided trello_write_grant_revoked
+              host_spawn host runner profile pool seat_restart restart_batch host_reboot host_reopen)
 
   @impl true
   def handle_info({event, payload}, socket) when event in @events do
@@ -57,4 +69,8 @@ defmodule ClaudiverseServerWeb.OperatorChannel do
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
+
+  # Which server copy this socket is on (NodeInfo).
+  @impl true
+  def handle_in("whoami", _payload, socket), do: {:reply, {:ok, ClaudiverseServerWeb.NodeInfo.reply()}, socket}
 end

@@ -21,6 +21,20 @@ defmodule ClaudiverseServerWeb.TaskControllerTest do
   end
 
 
+  test "supersede with no replacement, or one that does not exist, is a 422, never a 500", %{token: token} do
+    # MEASURED 2026-11-06 (lorem-admin, #2443): to_int(nil) is 0, so a missing
+    # superseded_by passed the "required" check and failed the foreign key: 500.
+    id = create(token, %{"ready" => true})["task"]["id"]
+    sup = fn body -> build_conn() |> auth(token) |> post("/api/tasks/#{id}/supersede", body) end
+
+    assert %{"error" => "superseded_by is required"} = sup.(%{"actor" => "lorem-admin"}) |> json_response(422)
+    assert sup.(%{"actor" => "lorem-admin", "superseded_by" => ""}) |> json_response(422)
+    assert sup.(%{"actor" => "lorem-admin", "superseded_by" => 99_999_999}) |> json_response(422)
+
+    other = create(token, %{"title" => "the replacement"})["task"]["id"]
+    assert %{"ok" => true} = sup.(%{"actor" => "lorem-admin", "superseded_by" => other}) |> json_response(200)
+  end
+
   test "a claimed task carries its BODY, not just a title", %{conn: conn, token: token} do
     # ⛔ REGRESSION. task_json omitted :body_md, and cv-runner builds the worker
     # prompt from `t.body_md || ""`. Every worker therefore received its TITLE

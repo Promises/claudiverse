@@ -14,6 +14,7 @@
 import type {
   AssistantMessage,
   AssistantMessageEvent,
+  ImageContent,
   StopReason,
   TextContent,
   ThinkingContent,
@@ -53,6 +54,43 @@ export function stopReason(sr: StopReason | string | undefined): string {
   }
 }
 
+/**
+ * A failed request's error message → the `error` kind a Claude seat's
+ * turn_complete carries (Claude Code's StopFailure vocabulary). pi puts the
+ * HTTP status first: measured 2026-10-25 on Z.ai's 5-hour limit,
+ * `429: {"code":"1308","message":"Usage limit reached for 5 hour. ..."}`.
+ */
+export function errorKind(message: string | undefined): string {
+  const m = (message ?? '').trim()
+  const status = Number(m.match(/^(\d{3})\b/)?.[1])
+  if (status === 429 || /rate.?limit|usage limit|quota/i.test(m)) return 'rate_limit'
+  if (status === 401 || status === 403) return 'authentication_failed'
+  if (status === 402) return 'billing_error'
+  if (status >= 500) return 'server_error'
+  return 'unknown'
+}
+
+/**
+ * The largest image a mirror row carries inline, in base64 characters. The
+ * server takes a JSON body of at most 8 MB (Plug's default) and moves each
+ * inline image into its file store (SeatFiles), where the apps fetch it; a
+ * bigger one is named instead of sent, so its whole batch is not refused.
+ */
+export const MAX_IMAGE_B64 = 6_000_000
+
+/**
+ * pi ImageContent → the Claude image block the apps render (Claude Code's
+ * own shape for a Read of a picture). Measured 2026-10-27: a pi seat's Read
+ * of a PNG showed in the Android app as "[image image]".
+ */
+export function imageBlock(b: ImageContent): Record<string, unknown> {
+  const mediaType = b.mimeType || 'image/png'
+  if (typeof b.data !== 'string' || !b.data) return { type: 'text', text: '[image]' }
+  if (b.data.length > MAX_IMAGE_B64)
+    return { type: 'text', text: `[image ${mediaType}, ${Math.round((b.data.length * 3) / 4 / 1024)} KB: too large to mirror]` }
+  return { type: 'image', source: { type: 'base64', media_type: mediaType, data: b.data } }
+}
+
 /** pi AssistantMessage content block → Claude content block. */
 function assistantBlock(b: TextContent | ThinkingContent | ToolCall): Record<string, unknown> {
   if (b.type === 'text') return { type: 'text', text: b.text ?? '' }
@@ -68,16 +106,29 @@ function assistantBlock(b: TextContent | ThinkingContent | ToolCall): Record<str
  * The finished assistant message as one mirror row. Carries model and the
  * thinking level it ran at, the way a mod's assistant rows do — the web shows
  * both on the seat, and the server extracts the model from its replies.
+ *
+ * A failed request (stopReason "error") comes from pi with EMPTY content and
+ * the reason in errorMessage; mirrored as-is it was a blank row, and a seat
+ * that hit its provider's limit looked like one that answered nothing. It is
+ * mirrored the way Claude Code writes its own: an "API Error: …" text block
+ * and isApiErrorMessage.
  */
 export function assistantRow(msg: AssistantMessage, uuid?: string, timestamp?: string): Row {
+  const content = (msg.content ?? []).map(assistantBlock)
+  const failed = msg.stopReason === 'error' && msg.errorMessage ? msg.errorMessage : undefined
+  if (failed) content.push({ type: 'text', text: `API Error: ${failed}` })
   const row: Row = {
     type: 'assistant',
     uuid: uuid ?? uid(),
     timestamp: timestamp ?? new Date(msg.timestamp ?? Date.now()).toISOString(),
     message: {
       role: 'assistant',
-      content: (msg.content ?? []).map(assistantBlock),
+      content,
     },
+  }
+  if (failed) {
+    row.isApiErrorMessage = true
+    row.error = errorKind(failed)
   }
   if (msg.model) (row.message as any).model = msg.model
   const effort = msg.thinkingLevel ?? msg.providerThinkingLevel
@@ -89,7 +140,7 @@ export function assistantRow(msg: AssistantMessage, uuid?: string, timestamp?: s
 export function userRow(msg: UserMessage, uuid?: string, timestamp?: string): Row {
   const content: unknown = typeof msg.content === 'string'
     ? msg.content
-    : (msg.content ?? []).map((b) => (b.type === 'text' ? { type: 'text', text: b.text ?? '' } : { type: 'text', text: '[image]' }))
+    : (msg.content ?? []).map((b) => (b.type === 'text' ? { type: 'text', text: b.text ?? '' } : imageBlock(b as ImageContent)))
   return {
     type: 'user',
     uuid: uuid ?? uid(),
@@ -104,9 +155,15 @@ export function userRow(msg: UserMessage, uuid?: string, timestamp?: string): Ro
  * "Tool result" fold for exactly this shape, keyed by tool_use_id.
  */
 export function toolResultRow(msg: ToolResultMessage, uuid?: string): Row {
-  const text = (msg.content ?? [])
-    .map((b) => (b.type === 'text' ? b.text ?? '' : `[image ${b.type ?? ''}]`))
+  const blocks = msg.content ?? []
+  const text = blocks
+    .filter((b) => b.type === 'text')
+    .map((b) => (b as { text?: string }).text ?? '')
     .join('\n')
+  const images = blocks.filter((b) => b.type === 'image').map((b) => imageBlock(b as ImageContent))
+  // A result with pictures is a list of blocks, as Claude Code records a Read
+  // of an image; one without stays a plain string.
+  const content: unknown = images.length ? [...(text ? [{ type: 'text', text }] : []), ...images] : text
   return {
     type: 'user',
     uuid: uuid ?? uid(),
@@ -117,7 +174,7 @@ export function toolResultRow(msg: ToolResultMessage, uuid?: string): Row {
         {
           type: 'tool_result',
           tool_use_id: msg.toolCallId,
-          content: text,
+          content,
           ...(msg.isError ? { is_error: true } : {}),
         },
       ],
@@ -306,6 +363,30 @@ export function replayRow(e: EntryLike): Row | null {
     return null
   }
   return null
+}
+
+/**
+ * Rows split into mirror batches of at most `maxRows` rows and about
+ * `maxBytes` of JSON each, in order: a batch with a few screenshots would
+ * otherwise pass the server's 8 MB body limit and be refused whole. A single
+ * row over `maxBytes` goes alone.
+ */
+export function batches(rows: Row[], maxRows = 200, maxBytes = 6_500_000): Row[][] {
+  const out: Row[][] = []
+  let cur: Row[] = []
+  let size = 0
+  for (const r of rows) {
+    const n = JSON.stringify(r).length
+    if (cur.length && (cur.length >= maxRows || size + n > maxBytes)) {
+      out.push(cur)
+      cur = []
+      size = 0
+    }
+    cur.push(r)
+    size += n
+  }
+  if (cur.length) out.push(cur)
+  return out
 }
 
 /** All replay rows for a session, in file order. */

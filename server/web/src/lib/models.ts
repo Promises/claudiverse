@@ -56,6 +56,10 @@ export const BUILT_IN: ModelList = {
     m("claude-sonnet-4-6", "Sonnet 4.6", "sonnet", false, true, null, true),
     m("claude-sonnet-4-5", "Sonnet 4.5", "sonnet", false, true, null, true),
     m("claude-sonnet-4-0", "Sonnet 4", "sonnet", false, true, null, true),
+    m("glm-5.4", "GLM-5.4 (Z.ai)", "glm", false, true, null, false),
+    m("glm-5.3", "GLM-5.3 (Z.ai)", "glm", false, true, null, false),
+    m("glm-5.3-flash", "GLM-5.3 Flash (Z.ai)", "glm", false, true, null, false),
+    m("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "deepseek", false, false, null, false),
   ],
   aliases: [
     { id: "default", label: "Default" },

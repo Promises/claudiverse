@@ -1,0 +1,47 @@
+# LiteLLM gateway for Mistral models (Proxy.Mistral). The claudiverse proxy
+# sends a seat's `mistral-*` / `codestral-*` request here, to the Anthropic
+# Messages endpoint /v1/messages, and LiteLLM translates it to Mistral's chat
+# completions and the answer back (streaming, tool calls).
+#
+# Each model_name is what a seat asks for. They map to the Vibe plan's model
+# ids (`mistral-vibe-cli-*`), which the key from Mistral's Vibe CLI sign-in
+# was measured to serve (2026-11-23), so use draws on the Vibe Pro plan.
+#
+# MISTRAL_API_KEY and LITELLM_MASTER_KEY come from /opt/claudiverse/.env;
+# neither is in this file.
+
+model_list:
+  # Mistral Medium 3.5, the model Vibe itself runs. 262k context, tools, vision.
+  - model_name: mistral-medium-3.5
+    litellm_params:
+      model: mistral/mistral-vibe-cli-latest
+      api_key: os.environ/MISTRAL_API_KEY
+  # Mistral Small, Vibe's fast model.
+  - model_name: mistral-small
+    litellm_params:
+      model: mistral/mistral-vibe-cli-fast
+      api_key: os.environ/MISTRAL_API_KEY
+
+  # GLM and DeepSeek as Mistral hosts them: a further fallback for the seats'
+  # glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash (a "mistral" credential in
+  # the proxy's list; Proxy.Mistral.hosted/1 names them). 1M context, tools.
+  - model_name: mistral-glm-5.3
+    litellm_params:
+      model: mistral/zai-glm-5-3
+      api_key: os.environ/MISTRAL_API_KEY
+  - model_name: mistral-glm-5.3-flash
+    litellm_params:
+      model: mistral/zai-glm-5-3-flash
+      api_key: os.environ/MISTRAL_API_KEY
+  - model_name: mistral-deepseek-v4.1-flash
+    litellm_params:
+      model: mistral/deepseek-v4-1-flash-1017
+      api_key: os.environ/MISTRAL_API_KEY
+
+litellm_settings:
+  # Mistral rejects what it does not know ("Extra inputs are not permitted"),
+  # such as Anthropic's thinking and cache_control: drop them.
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

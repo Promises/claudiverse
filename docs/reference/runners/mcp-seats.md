@@ -159,6 +159,9 @@ GitHub titles, read with the operator's tokens (see [github.md](../server/github
 | `gh:owner/repo` | its pull requests and issues: opened, closed, merged, commented, reviewed, checks passed or failed |
 | `gh:owner/repo:prs`, `gh:owner/repo:issues` | the same, for one kind |
 | `gh:owner/repo#123` | one pull request or issue |
+| `gh:owner/repo:releases` | a release published (prereleases too), or a prerelease promoted to a release; never by a plain `gh:owner/repo` watch |
+| `gh:owner/repo:stable-releases` | the same without prereleases |
+| `…:releases:<tag pattern>`, `…:stable-releases:<tag pattern>` | either, for tags matching the pattern (`*` any run of characters), e.g. `gh:OpenRAC/OpenRAC:stable-releases:sdk-v*` |
 | `gh:@me` | what newly awaits the tokens' owner: a review requested, assigned, mentioned |
 | `@github` | a token GitHub refused, or one within 7 days of its expiry |
 

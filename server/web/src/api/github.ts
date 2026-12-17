@@ -66,9 +66,11 @@ export interface GitHubSubscription {
   repo: string | null;
   /** The token that reads the repository; null if none reaches it (it is then never read). */
   token: { id: number; label: string; kind: GitHubToken["kind"] } | null;
+  /** How the token reaches it: its list of repositories has it, or it is a public repository no token lists. */
+  via?: "listed" | "public" | null;
   reached: boolean;
   /** Why a repository is not read: no token reaches it, or a token's repository list is not loaded yet. */
-  unreached: "no_token" | "repos_not_loaded" | null;
+  unreached: "no_token" | "repos_not_loaded" | "public_pending" | null;
   last_read_at: string | null;
 }
 

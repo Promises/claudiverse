@@ -14,6 +14,15 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
 
   schema "anthropic_auths" do
     field :label, :string
+    # "oauth" (a subscription login: refreshed, usage-polled) or "api_key" (a
+    # pay-per-token API key: no refresh, no usage poll; 2026-11-27).
+    field :kind, :string, default: "oauth"
+    # An API key leased by its priority, ahead of subscriptions, until this
+    # time; null or past: behind every subscription (AnthropicAuths.pick/1).
+    field :ahead_until, :utc_datetime
+    # API keys only: "free" (a monthly allowance; leased by priority among the
+    # subscriptions) or "credit" (a prepaid balance; leased after them all).
+    field :billing, :string, default: "credit"
     field :account_email, :string
     # The account's stable id, from the token response (`account.uuid`).
     field :account_uuid, :string
@@ -39,6 +48,13 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
     field :usage_snapshot, :map
     field :usage_checked_at, :utc_datetime
 
+    # AnthropicAuths.Pacing: written there only (not cast by changeset/2).
+    field :pace_target, :integer
+    field :pace_promoted_at, :utc_datetime
+    field :pace_note, :string
+    field :pace_usd_per_pct, :float
+    field :pace_warned_for, :utc_datetime
+
     timestamps()
   end
 
@@ -52,6 +68,9 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
     auth
     |> cast(attrs, [
       :label,
+      :kind,
+      :ahead_until,
+      :billing,
       :account_email,
       :account_uuid,
       :expires_at,
@@ -66,6 +85,8 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
       :usage_checked_at
     ])
     |> validate_required([:label])
+    |> validate_inclusion(:kind, ["oauth", "api_key"])
+    |> validate_inclusion(:billing, ["free", "credit"])
     |> validate_inclusion(:status, @statuses)
     |> put_encrypted(attrs, :access_token)
     |> put_encrypted(attrs, :refresh_token)
@@ -122,12 +143,23 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
   worth handing out, because the seat will 401 on its first request and we will
   have spent a lease to learn nothing.
   """
-  def token_valid?(%__MODULE__{access_token: nil}), do: false
-  def token_valid?(%__MODULE__{expires_at: nil}), do: false
+  # `margin_s`: how long it must still live. A host agent's pull asks for more
+  # (AnthropicAuths.host_pool/1): its copy is used for minutes after the pull.
+  def token_valid?(auth, margin_s \\ 60)
+  def token_valid?(%__MODULE__{access_token: nil}, _margin_s), do: false
+  # An API key has no expiry and nothing to refresh.
+  def token_valid?(%__MODULE__{kind: "api_key"}, _margin_s), do: true
+  def token_valid?(%__MODULE__{expires_at: nil}, _margin_s), do: false
 
-  def token_valid?(%__MODULE__{expires_at: exp}) do
-    DateTime.compare(exp, DateTime.add(DateTime.utc_now(), 60, :second)) == :gt
+  def token_valid?(%__MODULE__{expires_at: exp}, margin_s) do
+    DateTime.compare(exp, DateTime.add(DateTime.utc_now(), margin_s, :second)) == :gt
   end
+
+  @doc """
+  The lease order's sort key: an account Pacing promoted first, then priority,
+  then id. pick/1's queries order the same way.
+  """
+  def rank(%__MODULE__{} = a), do: {if(a.pace_promoted_at, do: 0, else: 1), a.priority, a.id}
 
   @doc """
   Usable for a lease? Reads the TIMESTAMP, never the cached `status` string.

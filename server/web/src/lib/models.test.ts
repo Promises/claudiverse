@@ -28,7 +28,9 @@ describe("modelChoice", () => {
 test("the 5.5 models are offered, by the ids Claude Code takes, 1M shown where the bare id is", () => {
   const ids = BUILT_IN.models.map((m) => m.id);
   for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]) expect(ids).toContain(id);
-  expect(ids.filter((id) => id.includes("[") || id.includes("."))).toEqual([]);
+  // Claude ids only (as the server's model_test scopes it): GLM and DeepSeek
+  // ids carry dots by name (glm-5.3, deepseek-v4.1-flash).
+  expect(ids.filter((id) => id.startsWith("claude-") && (id.includes("[") || id.includes(".")))).toEqual([]);
   expect(BUILT_IN.models.filter((m) => !m.older).map(modelLabel)).toContain("Haiku 5.5 (1M)");
   expect(modelLabel(BUILT_IN.models.find((m) => m.id === "claude-haiku-4-5")!)).toBe("Haiku 4.5");
 });

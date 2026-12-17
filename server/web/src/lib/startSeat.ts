@@ -48,6 +48,24 @@ export interface StartSeatForm {
   mode: string;
   model: string;
   pooled: boolean;
+  /** "pi" starts a pi seat where the machine offers one (piChoices). */
+  runtime?: "claude" | "pi";
+  /** A pi seat's model ("" for the machine's default) and thinking level ("" for pi's own). */
+  piModel?: string;
+  effort?: string;
+}
+
+/** The thinking level a pi seat starts at when none is chosen: what the GLM seats run at. */
+export const PI_DEFAULT_EFFORT = "high";
+
+/**
+ * What a pi seat may pick on this machine, or null where it can start none:
+ * an agent from 0.19 lists its pi models and thinking levels.
+ */
+export function piChoices(host: Host | undefined) {
+  const s = host?.spawn;
+  if (!s?.runtimes?.includes("pi") || !s.pi || s.pi.models.length === 0) return null;
+  return s.pi;
 }
 
 /**
@@ -57,6 +75,16 @@ export interface StartSeatForm {
  */
 export function spawnRequest(form: StartSeatForm, host: Host): SpawnRequest {
   const offers = host.spawn?.options ?? [];
+  const pi = piChoices(host);
+  // A pi seat: its model and thinking level; no mode (its limit is its
+  // folder) and no pool (it uses no Anthropic account).
+  if (form.runtime === "pi" && pi) {
+    const req: SpawnRequest = { path: form.path, title: form.title, mode: "auto", runtime: "pi" };
+    if (form.piModel && pi.models.some((m) => m.id === form.piModel)) req.model = form.piModel;
+    const effort = form.effort ?? PI_DEFAULT_EFFORT;
+    if (effort && offers.includes("effort") && pi.efforts.includes(effort)) req.effort = effort;
+    return req;
+  }
   const req: SpawnRequest = { path: form.path, title: form.title, mode: form.mode };
   if (form.model && offers.includes("model")) req.model = form.model;
   if (offers.includes("pooled") && !host.spawn?.pool_only) req.pooled = form.pooled;

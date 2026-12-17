@@ -9,10 +9,12 @@ import { modelChoice, modelLabel } from "../lib/models";
 import { useModels } from "../hooks/useModels";
 import { hasAppPowers } from "../lib/appOnly";
 import { sendNotice, type SendHow } from "../lib/outbox";
-import { cancelHeld, sendHeldNow, type HeldResult } from "../api/notify";
+import { cancelHeld, deleteQueued, sendHeldNow, steerQueued, type HeldResult, type QueueEntryResult } from "../api/notify";
 import MessageBubble from "../components/MessageBubble";
 import Outbox from "../components/Outbox";
 import PermissionDialog from "../components/PermissionDialog";
+import AcceptAllSwitch from "../components/AcceptAllSwitch";
+import KeepOnlineSwitch from "../components/KeepOnlineSwitch";
 import styles from "./SessionPage.module.css";
 
 export default function SessionPage() {
@@ -118,6 +120,19 @@ export default function SessionPage() {
     setNotice(why[r.status] ?? null);
   }
 
+  // An entry of a pi seat's own queue deleted or made to steer: the seat's
+  // next queue row shows the outcome, so only a refusal is worth a word.
+  async function onQueued(act: (sessionId: number, id: string) => Promise<QueueEntryResult>, id: string) {
+    const r = await act(sessionId, id);
+    const why: Partial<Record<QueueEntryResult["status"], string>> = {
+      too_late: "Too late: it is already entering the run.",
+      not_found: "The seat no longer lists that message; it has run.",
+      not_connected: "The seat is not taking messages right now; try again.",
+      error: "No answer from the server; try again.",
+    };
+    setNotice(why[r.status] ?? null);
+  }
+
   function handleSend(e: React.FormEvent) {
     e.preventDefault();
     send(appSend ? "force" : "send");
@@ -148,6 +163,11 @@ export default function SessionPage() {
             {[session.host && `on ${session.host}`, session.working_directory].filter(Boolean).join(" · ")}
           </span>
         </div>
+        <Link to={`/handoffs?role=${encodeURIComponent(session.title)}`} className={styles.handoffLink}>
+          Handoff
+        </Link>
+        <AcceptAllSwitch title={session.title} canChange={appSend} />
+        <KeepOnlineSwitch title={session.title} model={session.model ?? runningModel} canChange={appSend} />
         <div className={styles.status}>
           <span
             className={`${styles.dot} ${connected ? styles.dotConnected : styles.dotDisconnected}`}
@@ -195,6 +215,8 @@ export default function SessionPage() {
           held={held}
           onCancel={(id) => onHeld(cancelHeld, id)}
           onSendNow={(id) => onHeld(sendHeldNow, id)}
+          onDelete={(id) => onQueued(deleteQueued, id)}
+          onSteer={(id) => onQueued(steerQueued, id)}
         />
         <form onSubmit={handleSend} className={styles.inputRow}>
           <input

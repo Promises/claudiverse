@@ -50,14 +50,21 @@ flowchart LR
 - **Resume** a stopped seat on its conversation, **stop** one (close its tmux
   session; the conversation stays on disk), **interrupt** one, and **switch
   its permission mode** while it is idle.
+- **Safe reboot**: before a reboot, write down every seat and runner on the
+  machine (Prepare reboot); after it, the agent starts them all again on their
+  own conversations. It also keeps that list every minute, so after an
+  unexpected reboot or a power loss the app can bring them back (Reopen seats).
+  See [Safe reboot](../../docs/reference/host-agent/safe-reboot.md).
 - **Adopt** a seat you started by hand: find its process and stop exactly that
   one, so its profile can take over.
 - **Run on the account pool**: a runtime marked `pool_only` starts seats that
   have no Claude login of their own; their model requests go through the
   server's account pool.
-- Optionally, run a **local relay** so a `claude` you type in a shell also uses
-  the pool, falling back to your own login whenever the server can't serve a
-  request.
+- Optionally, run a **local relay** so a `claude` you type in a shell, and
+  every pooled seat cv-spawn starts here, uses the pool through it, and keeps
+  working when the server can't serve a request: straight to Anthropic on the
+  pool's own access tokens (pulled over the host channel, kept in memory,
+  never refreshed here), else a login of its own.
 
 ## This machine decides
 
@@ -116,6 +123,9 @@ Update with `git pull && ./install.sh`; the seats keep running. Remove with
 | `runtimes_dir` | Where Claude Code versions are kept (default `~/.claudiverse/runtimes`), see below |
 | `allow_remote_updates` | Whether the server may install a Claude Code version here and switch a runtime to it |
 | `relay_port` | Turns on the local relay (see `claude-relay.sh`) |
+| `relay_fallback_token_file` | A long-lived login (`claude setup-token`) the relay sends a pooled request with when the server cannot serve it and no synced pool token is usable; without it (and no login of its own) it is refused |
+| `relay_pool_sync` | `true` to pull the pool's access tokens for the relay (default off; the server's `CV_POOL_TOKEN_HOSTS` must list this host too) |
+| `relay_pool_sync_s` | Seconds between pulls of the pool's access tokens for the relay (default 300); pulled over the host channel, kept in memory, never refreshed here |
 
 MCP servers that profiles may name come from
 `~/.config/claudiverse/mcp-catalog.json` (`{"mcpServers": {name: entry}}`).

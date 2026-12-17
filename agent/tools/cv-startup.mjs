@@ -14,6 +14,14 @@ const DIALOGS = [
   { kind: "first-run setup", all: [/Dark mode/, /Light mode/, /To change this later, run \/theme|Choose the text style|Let's get started/] },
   { kind: "login", all: [/Select login method|Choose a login method/, /Claude account|Anthropic Console/] },
   { kind: "bypass-permissions confirmation", all: [/Bypass Permissions mode/, /Yes, I accept|No, exit/] },
+  // 2.1.316, MID-TURN, not only at startup (cv-runner looks for the worker's
+  // whole life). MEASURED 2026-11-06: both lorem-fleet GLM canaries sat ~70 min at the
+  // first, and the flash KA1 worker ~55 min at the second, reading "busy".
+  // The billing notice shows on a third-party gateway (api.z.ai) and comes
+  // back 24 h after it was acknowledged; the read prompt once per config dir
+  // (hasSeenAutoModeOutsideReadPrompt).
+  { kind: "auto-mode billing notice", all: [/isn't eligible because your requests go through/, /auto mode keeps working/, /Enter to continue/] },
+  { kind: "read-outside-the-working-directories prompt", all: [/Allow this read outside the working directories\?/, /Yes, and keep allowing/, /Esc to cancel/] },
 ];
 
 const TAIL_LINES = 40;

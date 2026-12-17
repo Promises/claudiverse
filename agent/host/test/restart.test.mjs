@@ -1,7 +1,7 @@
 // node --test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { idleProblem, unsentPrompt, readClaudeArgv, readClaudeEnv, rebuildArgs, capProblem, resumeCommand } from "../lib/restart.mjs";
+import { idleProblem, unsentPrompt, readClaudeArgv, readClaudeEnv, rebuildArgs, capProblem, paceProblem, resumeCommand } from "../lib/restart.mjs";
 
 const UUID = "d7dba841-a246-4186-9c74-da1d8534d610";
 
@@ -90,6 +90,56 @@ test("the new seat's arguments: effort and MCP configs come back, a config dir o
   assert.ok(rebuildArgs(cl, token).dropped.some((d) => d.startsWith("CLAUDE_CODE_OAUTH_TOKEN")));
 });
 
+test("a seat that ran through this machine's relay comes back pooled, with the agent's login, never ~/.claude's own", () => {
+  // MEASURED 2026-11-05: LyseInvoices-0f50 (relay, own login) came back unpooled and asked for /login.
+  const cl = readClaudeArgv(["/home/me/.local/bin/claude", "--name", "LyseInvoices-0f50"]);
+  const e = readClaudeEnv(["ANTHROPIC_BASE_URL=http://127.0.0.1:4097"]);
+  assert.deepEqual([e.pooled, e.relayed, e.poolOnly], [true, true, false]);
+  const b = rebuildArgs(cl, e, { loginFile: "/home/me/.config/claudiverse/pilot-oauth-token" });
+  assert.ok(b.extra.includes("--pooled"));
+  assert.equal(b.extra[b.extra.indexOf("--oauth-token-file") + 1], "/home/me/.config/claudiverse/pilot-oauth-token");
+  assert.ok(b.envNames.includes("CLAUDE_CODE_OAUTH_TOKEN"));
+  assert.ok(b.dropped.some((d) => d.includes("this machine's relay")));
+  assert.equal(b.mode, "auto", "no mode heard and none on its command line: auto");
+
+  // A relay session already pool-only (claude-relay.sh's placeholder) stays pool-only.
+  const po = rebuildArgs(cl, readClaudeEnv(["ANTHROPIC_BASE_URL=http://127.0.0.1:4097", "CLAUDE_CODE_OAUTH_TOKEN=cv-pool"]), { loginFile: "/x" });
+  assert.ok(po.extra.includes("--pool-only") && !po.extra.includes("--oauth-token-file"));
+  // On a machine whose seats run on the pool (spawn_pooled), a seat with no login of its own comes back pooled too
+  // (LyseInvoices-0f50 after its first restart had lost the relay URL)...
+  const bare = rebuildArgs(cl, readClaudeEnv(["PATH=/usr/bin"]), { loginFile: "/l", poolDefault: true });
+  assert.ok(bare.extra.includes("--pooled") && bare.extra[bare.extra.indexOf("--oauth-token-file") + 1] === "/l");
+  // ...but not on a machine that does not pool, nor a seat with its own config dir or token.
+  assert.ok(!rebuildArgs(cl, readClaudeEnv(["PATH=/usr/bin"]), { loginFile: "/l" }).extra.includes("--pooled"));
+  assert.ok(!rebuildArgs(cl, readClaudeEnv(["CLAUDE_CONFIG_DIR=/c"]), { loginFile: "/l", poolDefault: true }).extra.includes("--pooled"));
+  // Another endpoint is still dropped, not pooled.
+  const other = readClaudeEnv(["ANTHROPIC_BASE_URL=https://gateway.example"]);
+  assert.deepEqual([other.pooled, other.relayed], [false, false]);
+});
+
+test("a pooled seat cv-spawn put on this machine's relay (/seat/<title>) comes back pooled, its URL not dropped", () => {
+  const cl = readClaudeArgv(["/home/me/.local/bin/claude", "--name", "lorem-w3"]);
+  const po = readClaudeEnv(["ANTHROPIC_BASE_URL=http://127.0.0.1:4097/seat/lorem-w3", "CLAUDE_CODE_OAUTH_TOKEN=cv-pool"]);
+  assert.deepEqual([po.pooled, po.poolOnly, po.relayed], [true, true, false]);
+  assert.deepEqual(po.dropped, []);
+  const b = rebuildArgs(cl, po, { loginFile: "/l" });
+  assert.ok(b.extra.includes("--pool-only") && !b.extra.includes("--oauth-token-file"));
+  assert.ok(b.envNames.includes("ANTHROPIC_BASE_URL") && b.envNames.includes("ANTHROPIC_CUSTOM_HEADERS"));
+
+  // Its own login, the pool by header (cv-spawn --pooled): --pooled, its own login kept.
+  const own = readClaudeEnv(["ANTHROPIC_BASE_URL=http://localhost:4097/seat/lorem-w3/", "CLAUDE_CONFIG_DIR=/c"]);
+  assert.deepEqual([own.pooled, own.relayed, own.dropped], [true, false, []]);
+  const ob = rebuildArgs(cl, own, { loginFile: "/l" });
+  assert.ok(ob.extra.includes("--pooled") && !ob.extra.includes("--oauth-token-file"));
+
+  // Only the loopback relay's /seat/ form: anywhere else is still dropped.
+  for (const url of ["https://gateway.example/seat/lorem-w3", "http://127.0.0.1:4097/seat/a/b", "http://127.0.0.1:4097/seat/"]) {
+    const e = readClaudeEnv([`ANTHROPIC_BASE_URL=${url}`]);
+    assert.equal(e.pooled, false, url);
+    assert.match(e.dropped[0], /not the server's pool/, url);
+  }
+});
+
 test("max_seats before the stop: the seat being restarted is counted out; one the agent did not start needs a free place", () => {
   // MEASURED live (an M5, max_seats 10): seats the agent had not started were
   // stopped one after another, each restart adding one, until the 10th could
@@ -102,6 +152,18 @@ test("max_seats before the stop: the seat being restarted is counted out; one th
   // A dry run: the seats planned before it take their places first.
   assert.equal(capProblem(alive, "by-hand", 5), null);
   assert.match(capProblem(alive, "by-hand", 5, 2), /already runs 3 app-started seats, and the 2 restarted before it in this batch would take places$/);
+});
+
+test("one new seat per min_interval_s; a restart or a reboot's reopen is not paced", () => {
+  assert.match(paceProblem({ last: 1_000, now: 5_000, minS: 10 }), /at most one spawn per 10 s/);
+  assert.equal(paceProblem({ last: 1_000, now: 11_000, minS: 10 }), null);
+  assert.equal(paceProblem({ paced: false, last: 1_000, now: 1_001, minS: 10 }), null);
+});
+
+test("a reboot's reopen keeps the origin the seat had; a restart makes it spawn", () => {
+  const cl = readClaudeArgv(["/opt/claude/claude"]);
+  assert.deepEqual(rebuildArgs(cl, readClaudeEnv([])).extra.slice(0, 2), ["--origin", "spawn"]);
+  assert.deepEqual(rebuildArgs(cl, readClaudeEnv([]), { origin: "plain" }).extra.slice(0, 2), ["--origin", "plain"]);
 });
 
 test("the command that brings a stopped seat back by hand", () => {

@@ -50,10 +50,11 @@ defmodule ClaudiverseServer.Proxy.Credentials do
 
   @doc """
   `auth_id` answered 429. Cool it (once) and return the lease to retry with.
-  `resets_at` is the API's own reset time, when it gave one.
+  `resets_at` is the API's own reset time, when it gave one; `reason` is what
+  the account's row will say.
   """
-  def rate_limited(auth_id, resets_at, seat),
-    do: GenServer.call(__MODULE__, {:rate_limited, auth_id, resets_at, seat}, 30_000)
+  def rate_limited(auth_id, resets_at, seat, reason \\ "rate limited (429 via proxy)"),
+    do: GenServer.call(__MODULE__, {:rate_limited, auth_id, resets_at, seat, reason}, 30_000)
 
   @doc "`auth_id` answered 401. Force one refresh (once) and return the lease to retry with."
   def unauthorized(auth_id, seat), do: GenServer.call(__MODULE__, {:unauthorized, auth_id, seat}, 30_000)
@@ -72,11 +73,11 @@ defmodule ClaudiverseServer.Proxy.Credentials do
     reply(state, seat)
   end
 
-  def handle_call({:rate_limited, auth_id, resets_at, seat}, _from, state) do
+  def handle_call({:rate_limited, auth_id, resets_at, seat, reason}, _from, state) do
     result =
       if current_auth?(state, auth_id) do
         Logger.info("[proxy] #{state.lease.label} rate limited (via #{seat}); failing over")
-        relet(state, fn -> AnthropicAuths.report_rate_limited(state.lease.auth, resets_at, "rate limited (429 via proxy)") end, seat, "proxy-failover")
+        relet(state, fn -> AnthropicAuths.report_rate_limited(state.lease.auth, resets_at, reason) end, seat, "proxy-failover")
       else
         # Another request already failed this account over: in flight from the
         # old account, retry on the current one without a second report.
@@ -143,7 +144,7 @@ defmodule ClaudiverseServer.Proxy.Credentials do
 
   defp reply({:ok, state}, seat) do
     state = note_seat(state, seat, "proxy-lease")
-    {:reply, {:ok, Map.take(state.lease, [:auth_id, :label, :access_token])}, state}
+    {:reply, {:ok, Map.take(state.lease, [:auth_id, :label, :kind, :access_token])}, state}
   end
 
   defp reply({{:error, reason}, state}, _seat), do: {:reply, {:error, reason}, state}

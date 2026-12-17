@@ -77,6 +77,29 @@ describe("Start a seat", () => {
     expect(at("2.1.296")).toContain("claude-haiku-5-5");
   });
 
+  test("a pi seat on a machine that has pi: GLM-5.3 Flash at high by default, no mode or pool", async () => {
+    const pi = machine("box", { spawn: {
+      options: ["model", "pooled", "runtime", "write", "effort"], pool_only: false, pooled: true, runtimes: ["claude", "pi"],
+      pi: { models: [{ id: "zai/glm-5.3-flash", label: "GLM-5.3 Flash" }, { id: "zai/glm-5.3", label: "GLM-5.3" }],
+            default_model: "zai/glm-5.3-flash", efforts: ["off", "low", "high", "max"] } } });
+    const onStarted = vi.fn();
+    render(<StartSeat hosts={[pi]} onClose={() => {}} onStarted={onStarted} />);
+    await screen.findByRole("option", { name: "/home/me/projects/app" });
+    fireEvent.change(screen.getByLabelText("Folder"), { target: { value: "/home/me/projects/app" } });
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "pi" } });
+    expect(screen.queryByLabelText("Permission mode")).toBeNull();
+    expect(screen.queryByLabelText("Use the server's account pool")).toBeNull();
+    expect((screen.getByLabelText("Thinking") as HTMLSelectElement).value).toBe("high");
+    fireEvent.click(screen.getByRole("button", { name: "Start the seat" }));
+    await waitFor(() => expect(api.spawnSeat).toHaveBeenCalledWith("box",
+      { path: "/home/me/projects/app", title: "app", mode: "auto", runtime: "pi", effort: "high" }));
+  });
+
+  test("a machine without pi offers no Kind choice", () => {
+    render(<StartSeat hosts={hosts} onClose={() => {}} onStarted={() => {}} />);
+    expect(screen.queryByLabelText("Kind")).toBeNull();
+  });
+
   test("a sign-in that cannot start seats is told to sign in again, not shown the server's refusal", async () => {
     auth.scope = "api";
     render(<StartSeat hosts={hosts} onClose={() => {}} onStarted={() => {}} />);

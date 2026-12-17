@@ -79,6 +79,7 @@ flowchart TB
 | [account-pool.md](account-pool.md) | Anthropic account enrolment, the vault, refresh, the usage poller, cooling, lease and failover |
 | [github.md](github.md) | The operator's GitHub tokens: adding, checking, how they are kept |
 | [api-proxy.md](api-proxy.md) | The `/proxy` relay to the Anthropic API, pooled credentials, the traffic observer |
+| [glm-models.md](glm-models.md) | GLM models (`glm-5.3`, `glm-5.3-flash`) through the proxy to Z.ai or OpenCode Go with the stored credentials, by priority; OpenCode Go credentials and their refresh; model picker rows |
 | [auto-resume.md](auto-resume.md) | One `continue` for a seat whose turn died on an empty pool or a server restart that cut its stream |
 | [auth.md](auth.md) | Users, token contexts (`api`, `app`, `super`, `host:`), setup-code sign-up, login throttle |
 

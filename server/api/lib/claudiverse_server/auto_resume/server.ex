@@ -51,6 +51,23 @@ defmodule ClaudiverseServer.AutoResume.Server do
     :exit, _ -> :ok
   end
 
+  @doc """
+  Seats a machine reopened after a reboot, mid-turn when its list was taken
+  (Reboots.reopened/3): their incidents open, and what is due is nudged now.
+  Here, in this process, where it runs; on a copy where it does not (the
+  standby of two) the incidents are written directly, and the live copy's
+  next tick nudges them.
+  """
+  def reboot_reopened(user_id, seats, at) do
+    if Process.whereis(__MODULE__) do
+      GenServer.call(__MODULE__, {:reboot_reopened, user_id, seats, at})
+    else
+      AutoResume.reboot_reopened(user_id, seats, at)
+    end
+  catch
+    :exit, _ -> AutoResume.reboot_reopened(user_id, seats, at)
+  end
+
   @doc "Turn the rows still in flight into restart incidents (at boot; tests call it)."
   def boot(now \\ DateTime.utc_now()), do: GenServer.call(__MODULE__, {:boot, now})
 
@@ -74,6 +91,12 @@ defmodule ClaudiverseServer.AutoResume.Server do
   def handle_call({:boot, now}, _from, state) do
     cut = guarded("boot", fn -> AutoResume.boot(now) end, [])
     {:reply, cut, refresh(state)}
+  end
+
+  def handle_call({:reboot_reopened, user_id, seats, at}, _from, state) do
+    opened = guarded("reboot", fn -> AutoResume.reboot_reopened(user_id, seats, at) end, [])
+    guarded("nudge", fn -> AutoResume.nudge_due(DateTime.utc_now()) end, [])
+    {:reply, opened, refresh(state)}
   end
 
   def handle_call({:tick, now}, _from, state) do

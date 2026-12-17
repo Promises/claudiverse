@@ -134,6 +134,24 @@ defmodule ClaudiverseServerWeb.HostTest do
     assert %{model: "claude-haiku-4-5"} = ClaudiverseServer.Repo.reload!(bare)
   end
 
+  test "a GLM seat starts in acceptEdits when auto was asked; another mode asked for, or a Claude model, is kept", ctx do
+    alias ClaudiverseServerWeb.HostController
+    assert HostController.spawn_mode("glm-5.3", "auto") == "acceptEdits"
+    assert HostController.spawn_mode("glm-5.3-flash", nil) == "acceptEdits"
+    assert HostController.spawn_mode("glm-5.3", "plan") == "plan"
+    assert HostController.spawn_mode("glm-5.4", "auto") == "acceptEdits"
+    assert HostController.spawn_mode("deepseek-v4.1-flash", "auto") == "acceptEdits"
+    assert HostController.spawn_mode("mistral-medium-3.5", "auto") == "acceptEdits"
+    assert HostController.spawn_mode("claude-opus-5-5", "auto") == "auto"
+    assert HostController.spawn_mode("claude-haiku-4-5", "auto") == "auto"
+    assert HostController.spawn_mode(nil, nil) == "auto"
+
+    # And the machine is told so.
+    agent_offering!(ctx)
+    as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/projects/a", title: "g", model: "glm-5.3", mode: "auto"}) |> json_response(202)
+    assert_push "request", %{"op" => "spawn", "args" => %{"mode" => "acceptEdits", "model" => "glm-5.3"}}
+  end
+
   test "spawn passes runtime pi and its write folders on; the machine's runtimes are listed", ctx do
     agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write"], "runtimes" => ["claude", "pi", "bogus"]})
     hosts = as(ctx.app) |> get("/api/hosts") |> json_response(200) |> Map.fetch!("hosts")
@@ -141,6 +159,59 @@ defmodule ClaudiverseServerWeb.HostTest do
     as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/projects/a", title: "panic", runtime: "pi", write: ["/srv/projects/a/out"]})
     |> json_response(202)
     assert_push "request", %{"op" => "spawn", "args" => %{"runtime" => "pi", "write" => ["/srv/projects/a/out"]}}
+  end
+
+  test "a pi seat's model and thinking level: listed by the agent (0.19), passed on, an old agent refused", ctx do
+    pi = %{"models" => [%{"id" => "zai/glm-5.3-flash", "label" => "GLM-5.3 Flash"}, %{"id" => "zai/glm-5.3", "label" => "GLM-5.3"}, %{"id" => 7}],
+           "default_model" => "zai/glm-5.3-flash", "efforts" => ["off", "high"]}
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write", "effort"], "runtimes" => ["claude", "pi"], "pi" => pi})
+    hosts = as(ctx.app) |> get("/api/hosts") |> json_response(200) |> Map.fetch!("hosts")
+    assert %{"spawn" => %{"pi" => %{"models" => [%{"id" => "zai/glm-5.3-flash", "label" => "GLM-5.3 Flash"}, %{"id" => "zai/glm-5.3"}],
+                                   "default_model" => "zai/glm-5.3-flash", "efforts" => ["off", "high"]}}} = Enum.find(hosts, &(&1["name"] == "m5"))
+
+    as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/projects/tv", title: "tv", runtime: "pi", model: "zai/glm-5.3-flash", effort: "high"})
+    |> json_response(202)
+    assert_push "request", %{"op" => "spawn", "args" => %{"runtime" => "pi", "model" => "zai/glm-5.3-flash", "effort" => "high"}}
+
+    # A pi model id outside a pi spawn, a level that isn't pi's, a level for a Claude seat.
+    for body <- [%{path: "/srv/a", model: "zai/glm-5.3"}, %{path: "/srv/a", runtime: "pi", effort: "extreme"}, %{path: "/srv/a", effort: "high"}] do
+      assert as(ctx.app) |> post("/api/hosts/m5/spawn", body) |> json_response(400), inspect(body)
+    end
+
+    refute_push "request", _
+  end
+
+  test "a pi seat's system prompt: listed by the agent, passed on by name, refused off pi or from an agent without it", ctx do
+    pi = %{"models" => [%{"id" => "zai/glm-5.3", "label" => "GLM-5.3"}], "default_model" => "zai/glm-5.3", "efforts" => [],
+           "system_prompts" => ["reviewer", "tv-helper", ".hidden", "../escape", 7, String.duplicate("a", 65)]}
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write", "effort", "system_prompt"], "runtimes" => ["claude", "pi"], "pi" => pi})
+
+    hosts = as(ctx.app) |> get("/api/hosts") |> json_response(200) |> Map.fetch!("hosts")
+    assert %{"spawn" => %{"options" => options, "pi" => %{"system_prompts" => ["reviewer", "tv-helper"]}}} = Enum.find(hosts, &(&1["name"] == "m5"))
+    assert "system_prompt" in options
+
+    as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/projects/tv", title: "tv", runtime: "pi", system_prompt: "reviewer"})
+    |> json_response(202)
+    assert_push "request", %{"op" => "spawn", "args" => %{"runtime" => "pi", "system_prompt" => "reviewer"}}
+
+    # For a Claude seat, a name that is a path or hidden, not a string.
+    for body <- [%{path: "/srv/a", system_prompt: "reviewer"}, %{path: "/srv/a", runtime: "pi", system_prompt: "../escape"},
+                 %{path: "/srv/a", runtime: "pi", system_prompt: ".hidden"}, %{path: "/srv/a", runtime: "pi", system_prompt: 7}] do
+      assert as(ctx.app) |> post("/api/hosts/m5/spawn", body) |> json_response(400), inspect(body)
+    end
+
+    refute_push "request", _
+
+    # An agent that does not offer it is refused, not silently ignored.
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write", "effort"], "runtimes" => ["claude", "pi"]})
+    assert %{"error" => error} = as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/a", runtime: "pi", system_prompt: "reviewer"}) |> json_response(409)
+    assert error =~ "system_prompt"
+  end
+
+  test "an agent that does not offer effort is refused a pi thinking level", ctx do
+    agent_offering!(ctx, %{"options" => ["model", "pooled", "runtime", "write"], "runtimes" => ["claude", "pi"]})
+    assert %{"error" => error} = as(ctx.app) |> post("/api/hosts/m5/spawn", %{path: "/srv/a", runtime: "pi", effort: "high"}) |> json_response(409)
+    assert error =~ "effort"
   end
 
   test "spawn refuses a bad runtime or write list, and runtime pi from an agent that can't start one", ctx do

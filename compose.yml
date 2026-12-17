@@ -38,6 +38,14 @@ x-server: &server
     PHX_HOST: ${PHX_HOST:-localhost}
     PORT: ${PORT:-4000}
     DATABASE_PATH: /data/claudiverse.db
+    # The freebuff shim on the host (Proxy.Freebuff): the backend network's
+    # gateway, where freebuff-shim.service binds (FBHOST=10.231.40.1).
+    FREEBUFF_SHIM_URL: http://10.231.40.1:8792
+    # omniroute-free (Proxy.Omniroute): published on the same gateway.
+    OMNIROUTE_FREE_URL: ${OMNIROUTE_FREE_URL:-http://10.231.40.1:8118/v1}
+    # Hosts allowed to pull the pool's access tokens (HostChannel "pool_tokens"),
+    # comma-separated, default none. Set in .env, e.g. my-mac.local.
+    CV_POOL_TOKEN_HOSTS: ${CV_POOL_TOKEN_HOSTS:-}
     # Optional public-URL / origin tuning:
     PHX_SCHEME: ${PHX_SCHEME:-http}
     PHX_URL_PORT: ${PHX_URL_PORT:-${PORT:-4000}}
@@ -57,6 +65,11 @@ x-server: &server
     CV_USAGE_POLL: ${CV_USAGE_POLL:-1}
     CV_USAGE_POLL_MS: ${CV_USAGE_POLL_MS:-300000}
     CV_USAGE_COOLDOWN_PCT: ${CV_USAGE_COOLDOWN_PCT:-95}
+    # Mistral models go through the litellm service (Proxy.Mistral).
+    CV_LITELLM_URL: http://litellm:4000
+    CV_LITELLM_KEY: ${LITELLM_MASTER_KEY:-}
+    # Read-only use: the Vibe plan's usage for the apps (Proxy.Mistral.budget/0).
+    CV_MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
   volumes:
     - claudiverse_db:/data
   networks:
@@ -72,7 +85,10 @@ x-server: &server
 
 services:
   proxy:
-    image: caddy:2.10.2
+    image: caddy:2.11.9
+    labels:
+      # WUD must not recreate it (2026-11-05: a recreated proxy pinned the apps' sockets to the standby server; by 2026-12-04 WUD had moved it 2.10.2 -> 2.11.9 unseen).
+      wud.watch: "false"
     restart: unless-stopped
     logging:
       driver: json-file
@@ -92,6 +108,8 @@ services:
   server-blue:
     <<: *server
     image: claudiverse-server:blue
+    labels:
+      wud.watch: "false"   # a locally built image: no registry for WUD to check (it only logs errors)
     environment:
       <<: *server-env
       CLAUDIVERSE_NODE: blue
@@ -99,9 +117,35 @@ services:
   server-green:
     <<: *server
     image: claudiverse-server:green
+    labels:
+      wud.watch: "false"   # a locally built image: no registry for WUD to check (it only logs errors)
     environment:
       <<: *server-env
       CLAUDIVERSE_NODE: green
+
+  # Anthropic Messages -> Mistral translation for Mistral models
+  # (Proxy.Mistral, deploy/litellm.yaml). Only the servers reach it: no port
+  # is published.
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.108.6-lts
+    # Pinned on purpose: WUD (watch-by-default on .95) swapped it for
+    # v1.112.0-dev.2, which would not start (2026-11-23 20:37Z).
+    labels:
+      wud.watch: "false"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+    volumes:
+      - ./deploy/litellm.yaml:/app/config.yaml:ro
+    networks:
+      - backend
 
   web:
     build:
@@ -111,6 +155,8 @@ services:
         # Compile-time: bake the public API URL into the bundle.
         VITE_API_URL: ${VITE_API_URL:?set VITE_API_URL in .env}
     image: claudiverse-web:prod
+    labels:
+      wud.watch: "false"   # a locally built image: no registry for WUD to check (it only logs errors)
     restart: unless-stopped
     # Same unbounded-log cap as the servers — see the note there.
     logging:
@@ -132,6 +178,14 @@ networks:
     ipam:
       config:
         - subnet: 10.231.40.0/24
+          # Dynamic addresses only from .128 up (2026-12-09): the proxy's fixed
+          # 10.231.40.2 sits below the range, so a server that starts first after a
+          # reboot can no longer take it ("Address already in use", proxy down).
+          ip_range: 10.231.40.128/25
+          # Explicit: with an ip_range and no gateway, Docker made .128 the gateway,
+          # and the host services the servers reach on 10.231.40.1 (omniroute-free
+          # :8118, freebuff-shim :8792) became unreachable.
+          gateway: 10.231.40.1
 
 volumes:
   claudiverse_db:

@@ -25,6 +25,20 @@
   text-decoration: none;
 }
 
+.handoffLink {
+  font-size: 13px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.handoffLink:hover {
+  background: var(--bg-secondary);
+  text-decoration: none;
+}
+
 .sessionInfo {
   flex: 1;
 }

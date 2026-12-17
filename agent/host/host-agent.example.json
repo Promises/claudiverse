@@ -16,12 +16,15 @@
   "allow_remote_updates": false,
   "_relay": "Optional: the local relay for a plain `claude` (loopback only). Point the shell at it with claude-relay.zsh / claude-relay.bash, never with settings.json env (that overrides every seat's own routing).",
   "relay_port": 4097,
+  "relay_fallback_token_file": "~/.config/claudiverse/pilot-oauth-token",
+  "relay_pool_sync": false,
+  "relay_pool_sync_s": 300,
   "_profiles": "What a seat profile may choose on this machine. runtimes: name -> the binary it runs (absolute) and the Claude Code version it is (shown in the desktop); \"pool_only\": true when this machine has no Claude Code login of its own, so its seats run on the server's account pool. modes: a subset of default, acceptEdits, plan, auto (bypassPermissions is never allowed). MCP servers come from ~/.config/claudiverse/mcp-catalog.json ({\"mcpServers\": {name: entry}}), or mcp_catalog to put it elsewhere.",
   "runtimes": {
     "stock+mod": { "bin": "/Users/me/.claudiverse/runtimes/stock+mod/current", "version": "2.1.289" },
     "patched": { "bin": "/Users/me/Documents/projects/claudiverse/patch-ref/claude-rel", "version": "2.1.289" }
   },
-  "_pi": "Optional: the app's New seat may start a pi seat here (cv-spawn --runtime pi, macOS only): pi on a local model, for when no Anthropic account is left. Its writes are limited to folders inside the roots (default: its own folder); it reads everything. bin: the pi binary; model: the pi model id it runs; router_url / router_model: the small model that switches thinking on and off per run (optional); fleet: default panic. One pi seat per machine (cv-spawn refuses a second).",
+  "_pi": "Optional: the app's New seat may start a pi seat here (cv-spawn --runtime pi, macOS only): pi on a local model, for when no Anthropic account is left. Its writes are limited to folders inside the roots (default: its own folder); it reads everything. bin: the pi binary; model: the pi model id it runs; router_url / router_model: the small model that switches thinking on and off per run (optional); fleet: default panic. One pi seat per machine (cv-spawn refuses a second). system_prompts_dir (optional; default ~/.config/claudiverse/pi/system-prompts): each <name>.md directly in it (non-empty, at most 64 KiB) is a system prompt the New seat may start a pi seat with, in place of pi's own; read fresh, so files added or removed show without a restart.",
   "pi": { "bin": "/Users/me/.local/bin/pi", "model": "remote-ollama/<model>", "router_url": "http://<ollama-host>:11434", "router_model": "qwen3:1.7b" },
   "modes": ["default", "acceptEdits", "plan", "auto"],
   "max_seats": 10,

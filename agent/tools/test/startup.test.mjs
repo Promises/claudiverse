@@ -39,3 +39,12 @@ test("a dialog is escalated on a second look at least 15 s later, once; one that
   assert.equal(watchStartup(w.seen, trust, t0 + 30_000, spawned).escalate, null, "once");
   assert.equal(watchStartup(w.seen, pane("prompt-2.1.296.txt"), t0 + 45_000, spawned).seen, null);
 });
+
+test("2.1.316's mid-turn dialogs: the auto-mode billing notice and the read-outside prompt (lorem-fleet GLM canaries, 2026-11-06)", () => {
+  const billing = startupDialog(pane("billing-notice-2.1.316.txt"));
+  assert.equal(billing.kind, "auto-mode billing notice");
+  assert.doesNotMatch(billing.excerpt, /ANTHROPIC_BASE_URL/, "quoted from below the rule, never the worker's own lines");
+  assert.equal(startupDialog(pane("read-outside-2.1.316.txt")).kind, "read-outside-the-working-directories prompt");
+  // A worker that only prints the question is not at the prompt.
+  assert.equal(startupDialog("● Allow this read outside the working directories? is what 2.1.316 asks\n❯ "), null);
+});

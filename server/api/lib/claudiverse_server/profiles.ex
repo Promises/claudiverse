@@ -221,6 +221,14 @@ defmodule ClaudiverseServer.Profiles do
   starts. MEASURED 2026-10-11: after an unexpected reboot of a machine, every
   profile's row still read "running", so its agent's autostart skipped them all.
 
+  A profile whose seat a safe-reboot reopen of the machine is starting right
+  now (Reboots.reopening/2) is left to it: the reopen brings it back on its
+  own conversation, as its profile's seat, and the two must not both start
+  it. (After a PREPARED reboot the agent reopens before it joins, so its seats
+  are in `live` already.) The agent refuses a second start of a title that
+  runs, or is being started, all the same; this keeps autostart from
+  recording that refusal as the profile's last start.
+
   Returns the names it started.
   """
   def autostart(user_id, machine, live \\ nil) do
@@ -243,9 +251,18 @@ defmodule ClaudiverseServer.Profiles do
     |> Enum.flat_map(fn {p, i} ->
       if i > 0, do: Process.sleep(gap)
 
-      case start(user_id, p) do
-        :ok -> [p.name]
-        _ -> []
+      # Asked at each start, after the gap: the operator may press Reopen
+      # seats while autostart works through the machine's profiles.
+      cond do
+        MapSet.member?(ClaudiverseServer.Reboots.reopening(user_id, machine), p.name) ->
+          Logger.info("[profiles] #{p.name}: a reopen of #{machine} is starting its seat; autostart leaves it")
+          []
+
+        start(user_id, p) == :ok ->
+          [p.name]
+
+        true ->
+          []
       end
     end)
   end

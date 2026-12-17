@@ -25,6 +25,8 @@ defmodule ClaudiverseServer.Application do
       ClaudiverseServer.Sessions.Supervisor,
       # Stops "running" rows nothing can stop any more (no Room, long idle).
       {:live, ClaudiverseServer.Sessions.ZombieSweep},
+      # Reports forum tasks no runner has claimed for 30+ min (once each).
+      {:live, ClaudiverseServer.Forum.UnclaimedWatch},
       {:live, ClaudiverseServer.Notifications.Router},
       {:live, ClaudiverseServer.Knowledge.Custodian},
       # Serialises Anthropic token refresh per account. Not an optimisation:
@@ -41,10 +43,19 @@ defmodule ClaudiverseServer.Application do
       {Finch, name: ClaudiverseServer.Proxy.Finch, pools: %{default: [size: 64, conn_max_idle_time: 60_000]}},
       # GitHub's API, for the operator's subscriptions (GitHub).
       {Finch, name: ClaudiverseServer.GitHub.Finch},
+      # Trello's API, the same way (Trello).
+      {Finch, name: ClaudiverseServer.Trello.Finch},
+      {Finch, name: ClaudiverseServer.Zai.Finch},
       {Registry, keys: :unique, name: ClaudiverseServer.Proxy.Registry},
       {DynamicSupervisor, name: ClaudiverseServer.Proxy.Supervisor, strategy: :one_for_one},
       # The pool credential pooled proxy seats go out with (Proxy.Credentials).
       ClaudiverseServer.Proxy.Credentials,
+      # The Z.ai plan key GLM requests go out with (Proxy.ZaiKeys).
+      ClaudiverseServer.Proxy.ZaiKeys,
+      # What each GLM/DeepSeek provider delivered: size limits and estimates (Proxy.GlmRoutes).
+      ClaudiverseServer.Proxy.GlmRoutes,
+      # Per-seat/fleet/account usage of the calls the proxy carries (UsageStats).
+      ClaudiverseServer.UsageStats,
       # Live channel streams and held questions, per seat (SeatLinks).
       ClaudiverseServer.SeatLinks,
       # AskUserQuestion holds the mod polls, and answers between its polls.
@@ -62,9 +73,13 @@ defmodule ClaudiverseServer.Application do
       {:live, ClaudiverseServer.AutoResume.Server},
       # Reads GitHub for the gh: titles seats watch (GitHub.Poller).
       {:live, ClaudiverseServer.GitHub.Poller},
+      # Reads Trello for the trello: titles seats watch (Trello.Poller).
+      {:live, ClaudiverseServer.Trello.Poller},
+      # Reads the Z.ai Coding Plan keys' quota (Zai.QuotaPoller).
+      {:live, ClaudiverseServer.Zai.QuotaPoller},
       # Restarts outdated idle seats where the operator turned it on (AutoRestart.Job).
       {:live, ClaudiverseServer.AutoRestart.Job},
-    ] ++ ClaudiverseServer.Hosts.child_specs() ++ [
+    ] ++ ClaudiverseServer.Hosts.child_specs() ++ ClaudiverseServer.Reboots.child_specs() ++ [
       ClaudiverseServerWeb.Endpoint
     ]
 

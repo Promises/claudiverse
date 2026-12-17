@@ -49,13 +49,16 @@ defmodule ClaudiverseServerWeb.SessionChannel do
         # Send replay after join completes
         send(self(), :send_replay)
 
-        {:ok, socket}
+        {:ok, ClaudiverseServerWeb.NodeInfo.reply(), socket}
     end
   end
 
   # --- Sidecar events (from Claude CLI) ---
 
   @impl true
+  # Which server copy this socket is on (NodeInfo); any role may ask.
+  def handle_in("whoami", _payload, socket), do: {:reply, {:ok, ClaudiverseServerWeb.NodeInfo.reply()}, socket}
+
   def handle_in("mirror_messages", %{"messages" => messages}, %{assigns: %{role: "sidecar"}} = socket) do
     Room.mirror_messages(socket.assigns.session_id, messages)
     {:noreply, socket}

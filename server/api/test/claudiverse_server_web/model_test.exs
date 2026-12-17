@@ -21,7 +21,17 @@ defmodule ClaudiverseServerWeb.ModelTest do
     assert %{"one_m" => false, "accepts_1m_suffix" => true, "older" => true} = by_id["claude-sonnet-4-6"]
     assert %{"one_m" => false, "accepts_1m_suffix" => false} = by_id["claude-haiku-4-5"]
     # Ids are exact: no suffix, no dotted version (the web once sent claude-fable-5.1[1m]).
-    assert Enum.filter(Map.keys(by_id), &String.contains?(&1, ["[", "."])) == []
+    # Claude's ids, that is: GLM and DeepSeek ids carry their dot (glm-5.3, deepseek-v4.1-flash), as the proxy routes them.
+    claude_ids = for {id, m} <- by_id, m["family"] not in ["glm", "deepseek", "mistral"], do: id
+    assert Enum.filter(claude_ids, &String.contains?(&1, ["[", "."])) == []
+    assert Enum.filter(Map.keys(by_id), &String.contains?(&1, "[")) == []
+    assert %{"family" => "glm", "one_m" => false} = by_id["glm-5.3"]
+    assert %{"family" => "glm"} = by_id["glm-5.3-flash"]
+    assert %{"family" => "glm", "accepts_1m_suffix" => true} = by_id["glm-5.4"]
+    assert %{"family" => "deepseek", "accepts_1m_suffix" => false} = by_id["deepseek-v4.1-flash"]
+    # The Mistral-branded models are not offered (operator 2026-11-26: "we
+    # don't need the mistral name brand models"); the proxy still routes them.
+    assert Enum.filter(Map.keys(by_id), &String.starts_with?(&1, "mistral-")) == []
     assert Enum.map(body["aliases"], & &1["id"]) == ~w(default opus sonnet haiku opusplan)
   end
 

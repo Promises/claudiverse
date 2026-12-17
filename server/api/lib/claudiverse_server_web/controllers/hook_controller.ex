@@ -20,6 +20,7 @@ defmodule ClaudiverseServerWeb.HookController do
 
   alias ClaudiverseServer.QuestionHolds
   alias ClaudiverseServer.SeatLinks
+  alias ClaudiverseServer.SeatSettings
   alias ClaudiverseServer.Sessions.Room
 
   # Just under the hook's own 3600 s timeout, so the server answers first.
@@ -147,14 +148,39 @@ defmodule ClaudiverseServerWeb.HookController do
     json(conn, %{})
   end
 
-  def permission_request(conn, %{"seat" => seat, "wait" => wait} = input) when is_integer(wait) and wait > 0 do
+  # ⚠️ The seat's accept-all switch (SeatSettings, armed from the app): yes at
+  # once, and accept-edits mode for the rest of the session. Nothing is shown
+  # to the apps; the tool call itself is in the mirror. A plan approval still
+  # asks; an AskUserQuestion is never relayed here, and must not be allowed
+  # past its own dialog unanswered.
+  @always_ask ~w(ExitPlanMode AskUserQuestion)
+
+  def permission_request(conn, %{"seat" => seat} = input) do
+    if input["tool_name"] not in @always_ask and SeatSettings.accept_all?(conn.assigns.current_user.id, seat) do
+      Logger.warning("[hook] #{seat} permission #{input["tool_name"]} accepted (accept-all is on)")
+      json(conn, accept_all_decision())
+    else
+      relay_permission(conn, input)
+    end
+  end
+
+  defp accept_all_decision do
+    decision = %{
+      "behavior" => "allow",
+      "updatedPermissions" => [%{"type" => "setMode", "mode" => "acceptEdits", "destination" => "session"}]
+    }
+
+    %{"hookSpecificOutput" => %{"hookEventName" => "PermissionRequest", "decision" => decision}}
+  end
+
+  defp relay_permission(conn, %{"seat" => seat, "wait" => wait} = input) when is_integer(wait) and wait > 0 do
     case ClaudiverseServerWeb.McpController.seat_session(conn.assigns.current_user, seat) do
       nil -> json(conn, %{})
       session -> poll_permission(conn, session, input, min(wait, 25) * 1000)
     end
   end
 
-  def permission_request(conn, %{"seat" => seat} = input) do
+  defp relay_permission(conn, %{"seat" => seat} = input) do
     user = conn.assigns.current_user
 
     case ClaudiverseServerWeb.McpController.seat_session(user, seat) do

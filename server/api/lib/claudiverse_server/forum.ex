@@ -856,8 +856,13 @@ defmodule ClaudiverseServer.Forum do
   current row and its history snapshot stay consistent.
 
   Returns `{:ok, %Handoff{}}` or `{:error, changeset}`. Enqueues NO notification.
+
+  `if_version: n` (the operator's editor) writes only if the current version is
+  still `n` (0 = there is none yet); otherwise `{:error, {:conflict, current}}`
+  and nothing is written, so an edit never silently replaces a newer handoff
+  the seat saved meanwhile.
   """
-  def set_handoff(role, body, _opts \\ []) do
+  def set_handoff(role, body, opts \\ []) do
     role = if is_binary(role), do: String.trim(role), else: role
 
     # 🔴 `mode: :immediate` — TAKE THE WRITE LOCK AT BEGIN. This transaction
@@ -871,7 +876,14 @@ defmodule ClaudiverseServer.Forum do
     # would not have helped.
     Repo.transaction(fn ->
       existing = role && Repo.get_by(Handoff, role: role)
-      next_version = if existing, do: existing.version + 1, else: 1
+      current = if existing, do: existing.version, else: 0
+
+      case Keyword.fetch(opts, :if_version) do
+        {:ok, expected} when expected != current -> Repo.rollback({:conflict, existing})
+        _ -> :ok
+      end
+
+      next_version = current + 1
 
       result =
         (existing || %Handoff{})
@@ -902,9 +914,21 @@ defmodule ClaudiverseServer.Forum do
 
   def get_handoff(_), do: nil
 
-  @doc "All current handoffs (one per role), most-recently-updated first."
-  def list_handoffs do
-    Handoff |> order_by(desc: :updated_at, desc: :id) |> Repo.all()
+  @doc """
+  Current handoffs (one per role), most-recently-updated first. `q:` keeps the
+  roles containing it (case-insensitive); `limit:` caps the count.
+  """
+  def list_handoffs(opts \\ []) do
+    query = Handoff |> order_by(desc: :updated_at, desc: :id)
+
+    query =
+      case Keyword.get(opts, :q) do
+        q when is_binary(q) and q != "" -> where(query, [h], like(fragment("lower(?)", h.role), ^"%#{String.downcase(q)}%"))
+        _ -> query
+      end
+
+    query = if is_integer(opts[:limit]), do: limit(query, ^opts[:limit]), else: query
+    Repo.all(query)
   end
 
   @doc """

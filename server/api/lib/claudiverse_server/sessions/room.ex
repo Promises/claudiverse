@@ -47,6 +47,30 @@ defmodule ClaudiverseServer.Sessions.Room do
   # stayed busy ~20 min; every cv_send to it was refused as busy meanwhile.
   @readiness_neutral ~w(compact)
 
+  # A local command's rows (/mcp reconnect, /model, /status: the caveat, the
+  # command line and its output) are user rows that start no turn. Counted as
+  # work they flipped an idle seat to busy until its next turn: the seat
+  # reports idle as the command ends, and its rows arrive after that frame.
+  # MEASURED 2026-11-10: docs-mac read busy after a cv_send of /mcp reconnect
+  # all. A prompt command (a skill) still reads busy: its expanded prompt and
+  # the reply that follows are ordinary rows.
+  @local_command_prefixes ["<local-command-caveat>", "<local-command-stdout>", "<local-command-stderr>", "<command-name>"]
+
+  defp readiness_neutral?(msg_type, _message) when msg_type in @readiness_neutral, do: true
+
+  defp readiness_neutral?("user", %{"message" => %{"content" => content}}) do
+    text =
+      case content do
+        c when is_binary(c) -> c
+        [%{"type" => "text", "text" => t} | _] when is_binary(t) -> t
+        _ -> nil
+      end
+
+    is_binary(text) and String.starts_with?(String.trim_leading(text), @local_command_prefixes)
+  end
+
+  defp readiness_neutral?(_msg_type, _message), do: false
+
   defstruct [
     :session_id,
     :sidecar_channel_pid,
@@ -107,11 +131,33 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   `meta` (an app's send: `%{id: message_id, interrupt: bool}`) reaches an
   inbox seat with the text (see `deliver_prompt/3`); other paths get the text.
+
+  `meta.queue: true` (an app's plain Send, NotifyController) opts in to a
+  QUEUE SEAT's own queue: a busy seat with the "queue" capability
+  (claudiverse-pi-seat 0.6.0) takes it as a follow-up, run when its current
+  run settles, and the reply is `{:queued, position, id}`. It is no steer:
+  nothing enters the running run (that is Send now). Every other caller,
+  a seat's cv_send included, keeps reject-busy.
   """
   def send_message(session_id, content, meta \\ %{}) do
     GenServer.call(via(session_id), {:send_message, content, meta})
   catch
     :exit, _ -> {:error, :not_connected}
+  end
+
+  @doc """
+  Act on entry `id` of a queue seat's own queue, as its last prompt_queue row
+  lists it: `:cancel` deletes it, `:promote` makes a waiting follow-up steer
+  the running run. `:requested` when the entry is waiting there (the seat's
+  next prompt_queue row shows the outcome), `:already` when a promote finds it
+  steering already, `:too_late` when it is already entering the run,
+  `:unknown` when it is not listed (it ran, or was never queued there),
+  `:not_connected` when the seat takes no inbox items now.
+  """
+  def queue_entry(session_id, id, action) when action in [:cancel, :promote] do
+    GenServer.call(via(session_id), {:queue_entry, id, action})
+  catch
+    :exit, _ -> :not_connected
   end
 
   @doc """
@@ -515,13 +561,48 @@ defmodule ClaudiverseServer.Sessions.Room do
   # applies to both: channel text arriving mid-turn is treated as untrusted by
   # the model (measured), so idle-only delivery is required, not a courtesy.
   def handle_call({:send_message, content, meta}, _from, state) do
-    if state.idle do
-      state = deliver_held(state, length(state.held))
-      deliver_prompt(state, content, meta)
-      {:reply, :delivered, %{state | idle: false, readiness_known: true}}
-    else
-      {:reply, {:busy, busy_hint(state)}, state}
+    cond do
+      state.idle ->
+        state = deliver_held(state, length(state.held))
+        deliver_prompt(state, content, meta)
+        {:reply, :delivered, %{state | idle: false, readiness_known: true}}
+
+      meta[:queue] == true and queue_seat?(state) ->
+        {reply, state} = queue_on_seat(state, content, meta)
+        {:reply, reply, state}
+
+      true ->
+        {:reply, {:busy, busy_hint(state)}, state}
     end
+  end
+
+  # Delete or promote an entry of a queue seat's own queue (queue_entry/3).
+  def handle_call({:queue_entry, id, action}, _from, state) do
+    reply =
+      case Enum.find(state.prompt_queue, &(is_map(&1) and &1["id"] == id)) do
+        %{"state" => "queued"} = entry ->
+          key = if action == :cancel, do: "cancel", else: "promote"
+
+          cond do
+            action == :promote and entry["kind"] == "steer" ->
+              :already
+
+            deliver_inbox(state, %{key => id}) == :not_inbox ->
+              :not_connected
+
+            true ->
+              Logger.info("[queue] session=#{state.session_id}: #{key} #{id}")
+              :requested
+          end
+
+        %{} ->
+          :too_late
+
+        nil ->
+          :unknown
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:set_permission_mode, _mode}, _from, %{sidecar_channel_pid: nil} = state) do
@@ -983,7 +1064,8 @@ defmodule ClaudiverseServer.Sessions.Room do
     # Track idle for reject-busy: idle is true only on the synthetic "idle" frame.
     # Observability: when the flag actually flips, log + persist the transition
     # (which msg_type drove it). ~2 rows per idle cycle; best-effort, off the path.
-    new_idle = if msg_type in @readiness_neutral, do: state.idle, else: msg_type == "idle"
+    neutral = readiness_neutral?(msg_type, message)
+    new_idle = if neutral, do: state.idle, else: msg_type == "idle"
 
     if new_idle != state.idle do
       from = if state.idle, do: "idle", else: "busy"
@@ -999,7 +1081,7 @@ defmodule ClaudiverseServer.Sessions.Room do
       })
     end
 
-    readiness_known = state.readiness_known or msg_type not in @readiness_neutral
+    readiness_known = state.readiness_known or not neutral
 
     %{state | message_buffer: buffer, sequence: state.sequence + 1, idle: new_idle, readiness_known: readiness_known}
     |> settle_hook_permissions(msg_type, message)
@@ -1192,7 +1274,18 @@ defmodule ClaudiverseServer.Sessions.Room do
     {:delivered, %{state | idle: false, readiness_known: true}}
   end
 
+  # A queue seat holds and deletes messages itself (its Outbox entry), so an
+  # app's Send goes straight into its queue: no second hold here.
   defp queue(state, content, meta) do
+    if queue_seat?(state) do
+      deliver_prompt(state, content, meta)
+      {:delivered, state}
+    else
+      hold(state, content, meta)
+    end
+  end
+
+  defp hold(state, content, meta) do
     held_at = DateTime.utc_now()
     HeldMessages.prune(state.session_id)
     HeldMessages.hold!(state.session_id, meta.id, content, held_at)
@@ -1286,10 +1379,22 @@ defmodule ClaudiverseServer.Sessions.Room do
 
   defp inbox_item(content, meta) when meta == %{}, do: content
 
+  # deliver ("followUp" | "steer"), with the sender's source ("cv", "app"),
+  # goes only to a queue seat's queued items (queue_on_seat/3,
+  # claudiverse-pi-seat 0.6.0); every other item keeps its shape.
   defp inbox_item(content, meta) do
     %{"text" => content}
     |> then(&if(is_binary(meta[:id]), do: Map.put(&1, "id", meta[:id]), else: &1))
     |> then(&if(meta[:interrupt] == true, do: Map.put(&1, "interrupt", true), else: &1))
+    |> then(fn item ->
+      if meta[:deliver] in ["followUp", "steer"] do
+        item
+        |> Map.put("deliver", meta[:deliver])
+        |> then(&if(is_binary(meta[:source]), do: Map.put(&1, "source", meta[:source]), else: &1))
+      else
+        item
+      end
+    end)
   end
 
   # 🔴 AN INBOX MARK MUST NOT OUTLIVE ITS POLLER. One poll made a title an inbox
@@ -1307,7 +1412,9 @@ defmodule ClaudiverseServer.Sessions.Room do
         if stale_inbox?(state, owner, title) do
           Logger.info("[inbox] session=#{state.session_id} #{title}: no poll for #{inbox_stale_ms()} ms; back to the sidecar")
           for earlier <- ClaudiverseServer.SeatInbox.forget(owner, title),
-              do: forward_to_sidecar(state, "remote_input", %{"content" => ClaudiverseServer.SeatInbox.text(earlier)})
+              text = ClaudiverseServer.SeatInbox.text(earlier),
+              is_binary(text),
+              do: forward_to_sidecar(state, "remote_input", %{"content" => text})
 
           :not_inbox
         else
@@ -1405,6 +1512,30 @@ defmodule ClaudiverseServer.Sessions.Room do
   defp apply_inbox_hint(state, _event), do: state
 
   # Short hint of what the agent is doing, for a reject-busy reply.
+  # 🔴 A queue seat's own queue is bounded here: a sender looping on a busy
+  # seat must not pile prompts into it unseen.
+  @seat_queue_max 20
+
+  defp queue_seat?(state) do
+    case Sessions.get_session(state.session_id) do
+      %{capabilities: caps} when is_list(caps) -> "queue" in caps
+      _ -> false
+    end
+  end
+
+  defp queue_on_seat(state, content, meta) do
+    waiting = length(state.prompt_queue)
+
+    if waiting >= @seat_queue_max do
+      {{:busy, busy_hint(state) <> " (its queue is full: #{waiting} waiting)"}, state}
+    else
+      id = meta[:id] || message_id()
+      deliver_prompt(state, content, Map.merge(meta, %{id: id, deliver: "followUp"}))
+      Logger.info("[queue] session=#{state.session_id}: #{id} queued on the seat, #{waiting + 1} waiting")
+      {{:queued, waiting + 1, id}, state}
+    end
+  end
+
   defp busy_hint(state) do
     Enum.find_value(state.message_buffer, "in progress", fn msg ->
       with "assistant" <- Map.get(msg, "type"),

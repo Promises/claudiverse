@@ -79,6 +79,12 @@ export interface UsageSnapshot {
 export interface AnthropicAuth {
   id: number;
   label: string;
+  /** "oauth" (a subscription login) or "api_key" (billed per token). Absent on older servers. */
+  kind?: "oauth" | "api_key";
+  /** API keys: "free" (monthly allowance, resets on the 1st) or "credit" (prepaid balance). */
+  billing?: "free" | "credit";
+  /** API keys: leased by priority among the subscriptions until then. */
+  ahead_until?: string | null;
   account_email: string | null;
   status: AuthStatus;
   cooldown_until: string | null;

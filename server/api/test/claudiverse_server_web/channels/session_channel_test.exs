@@ -35,6 +35,27 @@ defmodule ClaudiverseServerWeb.SessionChannelTest do
     assert_push "replay", %{"messages" => []}
   end
 
+  test "a join reply and a whoami push name the server copy and whether it is live (NodeInfo)", %{socket: socket, session: session} do
+    # A copy running alone (no CLAUDIVERSE_NODE, as in tests): node nil, live.
+    {:ok, reply, channel} = subscribe_and_join(socket, SessionChannel, "session:#{session.id}", %{"role" => "observer"})
+    assert reply == %{node: nil, active: true}
+    ref = push(channel, "whoami", %{})
+    assert_reply ref, :ok, %{node: nil, active: true}
+
+    {:ok, op_reply, op} = subscribe_and_join(socket, ClaudiverseServerWeb.OperatorChannel, "operator:events", %{})
+    assert op_reply == %{node: nil, active: true}
+    ref = push(op, "whoami", %{})
+    assert_reply ref, :ok, %{node: nil, active: true}
+  end
+
+  test "a standby copy says so: node named, active false", %{socket: socket, session: session} do
+    System.put_env("CLAUDIVERSE_NODE", "blue")
+    on_exit(fn -> System.delete_env("CLAUDIVERSE_NODE") end)
+    # No lease row for "blue": it is not the live copy.
+    {:ok, reply, _channel} = subscribe_and_join(socket, SessionChannel, "session:#{session.id}", %{"role" => "observer"})
+    assert reply == %{node: "blue", active: false}
+  end
+
   test "a viewer joining a session with no Room gets an empty replay, not a crash", %{socket: socket, session: session} do
     [{pid, _}] = Registry.lookup(ClaudiverseServer.Sessions.Registry, session.id)
     ClaudiverseServer.Sessions.Supervisor.stop_room(pid)

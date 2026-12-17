@@ -40,7 +40,7 @@ defmodule ClaudiverseServerWeb.NotifyForceTest do
   test "force with the shared api token is 403 and delivers nothing", ctx do
     for force <- [true, "true"] do
       r = send_as(ctx.api, %{session_id: ctx.session.id, content: "pushed", force: force})
-      assert json_response(r, 403) == %{"error" => "force is app-only"}
+      assert json_response(r, 403) == %{"error" => "force is app-only unless the operator gives this seat force_send"}
     end
 
     refute_receive {:forward_to_sidecar, "remote_input", _}, 300
@@ -57,7 +57,7 @@ defmodule ClaudiverseServerWeb.NotifyForceTest do
     ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.292 (Claude Code) [claudiverse-mod]"))
     r = send_as(ctx.app, %{session_id: ctx.session.id, content: "/model opus", force: true}) |> json_response(200)
     assert %{"status" => "refused", "error" => error} = r
-    assert error =~ "/model was not delivered"
+    assert error =~ "/model opus was not delivered"
     refute_receive {:forward_to_sidecar, "remote_input", _}, 200
 
     # Not refused: held, as any Send to a busy seat.
@@ -66,6 +66,38 @@ defmodule ClaudiverseServerWeb.NotifyForceTest do
 
     ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.289 (Claude Code) [claudiverse]"))
     assert %{"status" => "held"} = send_as(ctx.app, %{session_id: ctx.session.id, content: "/model opus", force: true}) |> json_response(200)
+  end
+
+  test "/mcp reconnect|enable|disable reaches a mod seat on 0.13.0+; bare /mcp and other verbs never do", ctx do
+    send = fn content -> send_as(ctx.app, %{session_id: ctx.session.id, content: content, force: true}) |> json_response(200) end
+
+    ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.316 (Claude Code) [claudiverse-mod 0.13.0]"))
+    for ok <- ["/mcp reconnect all", "/mcp enable playwright", "/mcp disable gmail"],
+        do: assert(%{"status" => "held"} = send.(ok))
+
+    for no <- ["/mcp", "/mcp remove playwright", "/mcp reconnect"] do
+      assert %{"status" => "refused", "error" => error} = send.(no)
+      assert error =~ "only /compact, /mcp reconnect|enable|disable <server|all> are run"
+    end
+
+    # An older mod would refuse it on the seat, where its sender never hears.
+    ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.316 (Claude Code) [claudiverse-mod 0.12.4]"))
+    assert %{"status" => "refused", "error" => error} = send.("/mcp reconnect all")
+    assert error =~ "needs claudiverse-seat 0.13.0+"
+    assert error =~ "claudiverse-seat 0.12.4"
+    assert %{"status" => "held"} = send.("/compact")
+  end
+
+  test "a seat's slash command goes out without the [FROM -> TO] label; its prompt keeps it", ctx do
+    ClaudiverseServer.Repo.update!(Ecto.Changeset.change(ctx.session, client_version: "2.1.316 (Claude Code) [claudiverse-mod 0.13.0]"))
+    Room.mirror_messages(ctx.session.id, [%{"type" => "idle"}])
+
+    assert %{"status" => "delivered"} = send_as(ctx.api, %{session_id: ctx.session.id, content: "/mcp reconnect all", self: "Failover"}) |> json_response(200)
+    assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "/mcp reconnect all"}}
+
+    Room.mirror_messages(ctx.session.id, [%{"type" => "idle"}])
+    assert %{"status" => "delivered"} = send_as(ctx.api, %{session_id: ctx.session.id, content: "please run /mcp", self: "Failover"}) |> json_response(200)
+    assert_receive {:forward_to_sidecar, "remote_input", %{"content" => "[Failover -> busy-seat] please run /mcp"}}
   end
 
   test "interrupt with the shared api token is 403 and delivers nothing", ctx do

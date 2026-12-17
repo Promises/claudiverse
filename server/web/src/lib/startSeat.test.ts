@@ -1,12 +1,41 @@
 import { describe, expect, test } from "vitest";
 import type { Host } from "../api/hosts";
-import { defaultTitle, folderChoices, formProblem, modesFor, spawnRequest, type StartSeatForm } from "./startSeat";
+import { defaultTitle, folderChoices, formProblem, modesFor, piChoices, spawnRequest, type StartSeatForm } from "./startSeat";
 import { relativeTime } from "./relativeTime";
 
 const host = (spawn: Host["spawn"], modes: string[] = []): Host => ({
   name: "box", online: true, seats: 0, roots: ["/home/me/projects"], version: "0.13.0", modes, spawn, last_seen_at: null,
 });
 const form: StartSeatForm = { path: "/home/me/projects/app", title: "app", mode: "auto", model: "haiku", pooled: true };
+
+// The M5's agent since 0.19: GLM through pi.
+const PI_SPAWN = {
+  options: ["model", "pooled", "runtime", "write", "effort"], pool_only: false, pooled: true, runtimes: ["claude", "pi"],
+  pi: { models: [{ id: "zai/glm-5.3-flash", label: "GLM-5.3 Flash" }, { id: "zai/glm-5.3", label: "GLM-5.3" }],
+        default_model: "zai/glm-5.3-flash", efforts: ["off", "low", "medium", "high", "max"] },
+};
+
+describe("a pi seat", () => {
+  test("asks for runtime pi, the model and the thinking level; no mode of its own, no pool", () => {
+    expect(spawnRequest({ ...form, mode: "plan", runtime: "pi", piModel: "zai/glm-5.3", effort: "low" }, host(PI_SPAWN)))
+      .toEqual({ path: "/home/me/projects/app", title: "app", mode: "auto", runtime: "pi", model: "zai/glm-5.3", effort: "low" });
+  });
+
+  test("defaults: the machine's model, thinking high", () => {
+    expect(spawnRequest({ ...form, runtime: "pi" }, host(PI_SPAWN)))
+      .toEqual({ path: "/home/me/projects/app", title: "app", mode: "auto", runtime: "pi", effort: "high" });
+  });
+
+  test("is not offered by a machine without pi, or by an agent that lists no pi models; a Claude seat is asked then", () => {
+    expect(piChoices(host({ options: ["model", "pooled"], pool_only: false, pooled: false }))).toBeNull();
+    expect(piChoices(host({ ...PI_SPAWN, pi: undefined }))).toBeNull();
+    expect(spawnRequest({ ...form, runtime: "pi" }, host({ ...PI_SPAWN, pi: undefined }))).not.toHaveProperty("runtime");
+  });
+
+  test("a model the machine does not list is left to its default", () => {
+    expect(spawnRequest({ ...form, runtime: "pi", piModel: "zai/glm-9" }, host(PI_SPAWN))).not.toHaveProperty("model");
+  });
+});
 
 describe("spawnRequest", () => {
   test("asks for a model and pooling where the machine's agent offers them", () => {

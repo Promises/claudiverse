@@ -127,6 +127,26 @@ defmodule ClaudiverseServer.Sessions do
     Repo.exists?(from s in Session, where: s.user_id == ^user_id and s.title == ^title)
   end
 
+  @doc """
+  The fleet `user_id`'s seat `title` belongs to: its newest row that names
+  one, else nil. Newest WITH a fleet, not newest: the proxy's observer
+  registers a seat's row before the seat or its runner has said its fleet
+  (Proxy.Observer, `stamp_runner_seat/4`), so the newest row may not know it
+  yet. Proxy.ZaiKeys reads it to keep a fleet-restricted credential to its
+  fleets.
+  """
+  def fleet_of(user_id, title) when is_binary(title) do
+    from(s in Session,
+      where: s.user_id == ^user_id and s.title == ^title and not is_nil(s.fleet) and s.fleet != "",
+      order_by: [desc: s.id],
+      limit: 1,
+      select: s.fleet
+    )
+    |> Repo.one()
+  end
+
+  def fleet_of(_user_id, _title), do: nil
+
   # With last_activity_at, as the list computes it. Without it the serializer
   # fell back to inserted_at, so GET /api/sessions/:id said "8h ago" for a seat
   # the list showed active minutes ago (measured on 203737 by the app).
@@ -197,10 +217,10 @@ defmodule ClaudiverseServer.Sessions do
     from(s in Session,
       where: s.user_id == ^user_id and (s.host == ^host or is_nil(s.host)) and s.title == ^title and
                s.status == :running and s.type != :proxy and (s.inserted_at >= ^since or s.updated_at >= ^since),
-      order_by: [desc: s.inserted_at, desc: s.id],
-      limit: 1
+      order_by: [desc: s.inserted_at, desc: s.id]
     )
-    |> Repo.one()
+    |> Repo.all()
+    |> started_seat(known)
     |> case do
       nil ->
         nil
@@ -216,6 +236,25 @@ defmodule ClaudiverseServer.Sessions do
 
         session |> Ecto.Changeset.change(changes) |> Repo.update()
     end
+  end
+
+  # Which of the rows that bear the title is the seat just started. Two
+  # running rows can share a title (a session that inherited another seat's
+  # CLAUDIVERSE_TITLE registered under it), and the newest of them was taken:
+  # MEASURED 2026-11-13, claudiverse-desktop's profile restart stamped its
+  # conversation, folder, model and profile onto oneplus-6-glm's row, which
+  # then took the desktop's next registration (its conversation_id matched)
+  # and cut oneplus-6-glm off. So a row in another folder than the one the
+  # seat was started in is not this seat, and of the rest the one that
+  # already holds the resumed conversation comes first, then the newest.
+  defp started_seat(rows, known) do
+    dir = known[:working_directory]
+    conv = known[:conversation_id]
+
+    rows
+    |> Enum.reject(&(is_binary(dir) and is_binary(&1.working_directory) and &1.working_directory != dir))
+    |> Enum.sort_by(&if(is_binary(conv) and conv in [&1.claude_session_id, &1.conversation_id], do: 0, else: 1))
+    |> List.first()
   end
 
   @doc """

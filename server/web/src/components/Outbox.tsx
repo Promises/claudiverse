@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { secondsLeft, type HeldMessage, type QueuedPrompt } from "../lib/outbox";
+import { editable, queueLabel, secondsLeft, type HeldMessage, type QueuedPrompt } from "../lib/outbox";
 import styles from "./Outbox.module.css";
 
 interface OutboxProps {
@@ -7,15 +7,21 @@ interface OutboxProps {
   held: HeldMessage[];
   onCancel: (id: string) => void;
   onSendNow: (id: string) => void;
+  /** Delete an entry of a pi seat's own queue. */
+  onDelete: (id: string) => void;
+  /** Make a waiting follow-up in a pi seat's queue steer the running run. */
+  onSteer: (id: string) => void;
 }
 
 /**
  * What is on its way to the seat. First the Sends the server still holds (a
  * busy seat's cancel window): each can be taken back, or sent now, ending
  * Claude's turn. Then the prompts in the seat's own queue, as the seat
- * reported them: they run when its turn ends, and cannot be taken back.
+ * reported them. A Claude seat's run when its turn ends and cannot be taken
+ * back; a pi seat's (each says its kind) can be deleted until it enters a
+ * run, and a follow-up can be made to steer the running run instead.
  */
-export default function Outbox({ queue, held, onCancel, onSendNow }: OutboxProps) {
+export default function Outbox({ queue, held, onCancel, onSendNow, onDelete, onSteer }: OutboxProps) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (held.length === 0) return;
@@ -44,8 +50,18 @@ export default function Outbox({ queue, held, onCancel, onSendNow }: OutboxProps
           <li key={p.id} className={styles.item}>
             <span className={styles.text}>{p.text}</span>
             <span className={p.state === "interrupting" ? `${styles.state} ${styles.interrupting}` : styles.state}>
-              {p.state === "interrupting" ? "interrupting…" : "in Claude's queue"}
+              {queueLabel(p)}
             </span>
+            {editable(p) && p.kind === "followUp" && (
+              <button type="button" className={styles.action} onClick={() => onSteer(p.id)}>
+                Steer
+              </button>
+            )}
+            {editable(p) && (
+              <button type="button" className={styles.action} onClick={() => onDelete(p.id)}>
+                Delete
+              </button>
+            )}
           </li>
         ))}
       </ol>
