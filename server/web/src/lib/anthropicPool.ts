@@ -5,7 +5,8 @@ import type { AnthropicAuth } from "../api/anthropicAuths";
  * are paid for (operator 2026-11-27):
  *
  * - `subscriptions`: Claude logins (kind "oauth").
- * - `free`: API keys spending a monthly allowance that resets on the 1st.
+ * - `free`: API keys spending a monthly allowance that resets on the
+ *   account's billing day (`billing_day`; the 1st is assumed when unset).
  *   Leased by priority among the subscriptions.
  * - `credit`: API keys spending a prepaid balance, i.e. real money. Leased
  *   only after every subscription.

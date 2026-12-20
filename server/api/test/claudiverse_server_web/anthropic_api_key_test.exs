@@ -150,6 +150,103 @@ defmodule ClaudiverseServerWeb.AnthropicApiKeyTest do
     assert Repo.get!(AnthropicAuth, key.id).billing == "free"
   end
 
+  describe "billing day" do
+    test "next_billing_reset: this month's day while still ahead, else next month's, at 00:00 UTC" do
+      reset = &AnthropicAuths.next_billing_reset/2
+
+      assert reset.(~U[2026-12-10 13:45:00Z], 15) == ~U[2026-12-15 00:00:00Z], "before the day: this month"
+      assert reset.(~U[2026-12-20 13:45:00Z], 15) == ~U[2027-01-15 00:00:00Z], "after the day: next month, across the year"
+      assert reset.(~U[2026-12-15 08:00:00Z], 15) == ~U[2027-01-15 00:00:00Z], "on the day, after its midnight: next month"
+
+      # Exactly at the reset: strictly after now, so the next one.
+      assert reset.(~U[2026-12-15 00:00:00Z], 15) == ~U[2027-01-15 00:00:00Z]
+      assert reset.(~U[2026-12-14 23:59:59Z], 15) == ~U[2026-12-15 00:00:00Z]
+
+      # A day past the month's end is its last day.
+      assert reset.(~U[2026-11-10 00:00:00Z], 31) == ~U[2026-11-30 00:00:00Z], "31 in a 30-day month"
+      assert reset.(~U[2026-11-30 12:00:00Z], 31) == ~U[2026-12-31 00:00:00Z], "and back to the 31st after it"
+      assert reset.(~U[2027-02-01 00:00:00Z], 31) == ~U[2027-02-28 00:00:00Z], "February"
+      assert reset.(~U[2028-02-01 00:00:00Z], 30) == ~U[2028-02-29 00:00:00Z], "February in a leap year"
+      assert reset.(~U[2027-01-31 06:00:00Z], 31) == ~U[2027-02-28 00:00:00Z], "January 31st past midnight: February's last day"
+      assert reset.(~U[2026-12-31 06:00:00Z], 1) == ~U[2027-01-01 00:00:00Z], "day 1 is the old fallback"
+    end
+
+    test "spend_retry_at: hourly in the 48 hours after the billing day, else the next billing day" do
+      retry = &AnthropicAuths.spend_retry_at/2
+
+      # MEASURED 2026-12-20: day 20 still refused at 00:00:24Z. An hour, not a month.
+      assert retry.(~U[2026-12-20 00:00:24Z], 20) == ~U[2026-12-20 01:00:24Z]
+      assert retry.(~U[2026-12-21 23:59:00Z], 20) == ~U[2026-12-22 00:59:00Z], "still inside 48 h"
+      assert retry.(~U[2026-12-22 00:00:00Z], 20) == ~U[2027-01-20 00:00:00Z], "48 h after: the next billing day"
+      assert retry.(~U[2026-12-10 13:45:00Z], 20) == ~U[2026-12-20 00:00:00Z], "before the day: the day"
+
+      # Across a month and a year: day 31 reset on 31 Dec, refused on 1 Jan.
+      assert retry.(~U[2027-01-01 06:00:00Z], 31) == ~U[2027-01-01 07:00:00Z]
+      # Clamped day: 31 in February resets on the 28th; refused on 1 March.
+      assert retry.(~U[2027-03-01 12:00:00Z], 31) == ~U[2027-03-01 13:00:00Z]
+    end
+
+    test "the settings path sets and clears it; a change clears a spend cooldown, not a rate-limit one", ctx do
+      {:ok, key} = AnthropicAuths.add_api_key("Paid", "KEY-OK")
+      until = DateTime.utc_now() |> DateTime.add(86_400 * 10) |> DateTime.truncate(:second)
+      spend = "API key spend limit or credit reached (400 via proxy)"
+      key |> Ecto.Changeset.change(status: "cooling_down", cooldown_until: until, cooldown_reason: spend) |> Repo.update!()
+
+      body = as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Paid", billing_day: 15}) |> json_response(200)
+      assert {body["billing_day"], body["status"], body["cooldown_until"]} == {15, "available", nil}
+      key = Repo.get!(AnthropicAuth, key.id)
+      assert {key.billing_day, key.status, key.cooldown_until, key.cooldown_reason} == {15, "available", nil, nil}
+
+      # Unchanged: the same day again leaves a (new) spend cooldown alone.
+      key |> Ecto.Changeset.change(status: "cooling_down", cooldown_until: until, cooldown_reason: spend) |> Repo.update!()
+      {:ok, _} = AnthropicAuths.add_api_key("Paid", nil, billing_day: 15)
+      assert Repo.get!(AnthropicAuth, key.id).status == "cooling_down"
+
+      # Other settings alone leave billing_day as it was.
+      {:ok, same} = AnthropicAuths.add_api_key("Paid", nil, priority: 12)
+      assert {same.billing_day, same.status} == {15, "cooling_down"}
+
+      # A rate-limit cooldown is not about the billing day: it stays.
+      key = Repo.get!(AnthropicAuth, key.id)
+      key |> Ecto.Changeset.change(cooldown_reason: "rate limited (429 via proxy)") |> Repo.update!()
+      {:ok, moved} = AnthropicAuths.add_api_key("Paid", nil, billing_day: 20)
+      assert {moved.billing_day, moved.status, moved.cooldown_until} == {20, "cooling_down", until}
+
+      # An explicit null clears it.
+      body = as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Paid", billing_day: nil}) |> json_response(200)
+      assert body["billing_day"] == nil
+      assert Repo.get!(AnthropicAuth, key.id).billing_day == nil
+    end
+
+    test "the add path takes it, keeps it on a replace without one, and a numeric string is accepted", ctx do
+      body = as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Paid", key: "KEY-OK", billing_day: "7"}) |> json_response(200)
+      assert body["billing_day"] == 7
+
+      body = as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Paid", key: "KEY-OK"}) |> json_response(200)
+      assert body["billing_day"] == 7
+    end
+
+    test "out of range or not a whole number is refused, and nothing changes", ctx do
+      {:ok, key} = AnthropicAuths.add_api_key("Paid", "KEY-OK", billing_day: 15)
+
+      for bad <- [0, 32, "x", "15th", 15.5, -1] do
+        assert %{"detail" => "billing_day must be a whole number from 1 to 31, or null"} =
+                 as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Paid", billing_day: bad}) |> json_response(400),
+               "billing_day #{inspect(bad)}"
+      end
+
+      # The add path refuses it too, before the key is checked or stored.
+      assert %{"detail" => "billing_day must be" <> _} =
+               as(ctx.app) |> post("/api/anthropic_auths/api_key", %{label: "Other", key: "KEY-OK", billing_day: 32}) |> json_response(400)
+
+      assert Repo.get_by(AnthropicAuth, label: "Other") == nil
+      assert Repo.get!(AnthropicAuth, key.id).billing_day == 15
+
+      # The changeset enforces the range for any other caller.
+      assert {:error, %Ecto.Changeset{}} = AnthropicAuths.add_api_key("Paid", nil, billing_day: 32)
+    end
+  end
+
   test "a seat leasing directly never gets the key: with only the key left the pool is empty to it", ctx do
     {:ok, _} = AnthropicAuths.add_api_key("Paid", "KEY-OK")
 

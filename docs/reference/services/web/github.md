@@ -29,9 +29,11 @@ The form's hint says which token to make: a fine-grained token, read-only, with 
 
 If the server has no `CV_VAULT_KEY`, a "Vault key not configured" notice says tokens cannot be stored.
 
+Last, a "Forgejo / Gitea" section (`ForgeSection`) holds the tokens for Forgejo and Gitea servers (`GET /api/forge/tokens`). Each card shows the forge's host, the label, the account, the server's version, when it was checked and its status, with "Check again" and "Remove"; a refused token shows the server's error. Its form, "Add a Forgejo or Gitea token", has Base URL, Label and Forge token (a password field, cleared once the token is added). The hint says a token is optional, a public repository being read without one, and that it should be read-only with `read:user`, `read:repository` and `read:issue`. The section loads on its own, so a failure there does not hide the GitHub tokens. See the server's [forge page](../../server/forge.md).
+
 ## Interface
 
-The page calls, through `server/web/src/api/github.ts`: `GET /api/github/tokens`, `GET /api/github/subscriptions`, `POST /api/github/tokens`, `POST /api/github/tokens/:id/check`, `DELETE /api/github/tokens/:id`. All need an app or super token, which is what the panel signs in with.
+The page calls, through `server/web/src/api/github.ts`: `GET /api/github/tokens`, `GET /api/github/subscriptions`, `POST /api/github/tokens`, `POST /api/github/tokens/:id/check`, `DELETE /api/github/tokens/:id`; and through `server/web/src/api/forge.ts`: `GET /api/forge/tokens`, `POST /api/forge/tokens`, `POST /api/forge/tokens/:id/check`, `DELETE /api/forge/tokens/:id`. All need an app or super token, which is what the panel signs in with.
 
 ## Failure modes and troubleshooting
 
@@ -41,10 +43,12 @@ The page calls, through `server/web/src/api/github.ts`: `GET /api/github/tokens`
 ## Related pages
 
 - [Server: GitHub](../../server/github.md)
+- [Server: Forgejo and Gitea](../../server/forge.md)
 - [accounts.md](accounts.md), the other page that holds credentials
 
 ## Source
 
 - `server/web/src/pages/GitHubPage.tsx` (styles from `AccountsPage.module.css`), `server/web/src/pages/GitHubPage.test.tsx`
 - `server/web/src/api/github.ts`
+- `server/web/src/pages/ForgeSection.tsx`, `server/web/src/pages/ForgeSection.test.tsx`, `server/web/src/api/forge.ts`
 - `server/web/src/lib/github.ts`, `server/web/src/lib/github.test.ts`

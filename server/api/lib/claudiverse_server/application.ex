@@ -43,6 +43,8 @@ defmodule ClaudiverseServer.Application do
       {Finch, name: ClaudiverseServer.Proxy.Finch, pools: %{default: [size: 64, conn_max_idle_time: 60_000]}},
       # GitHub's API, for the operator's subscriptions (GitHub).
       {Finch, name: ClaudiverseServer.GitHub.Finch},
+      # Forgejo and Gitea servers, the same way (Forge).
+      {Finch, name: ClaudiverseServer.Forge.Finch},
       # Trello's API, the same way (Trello).
       {Finch, name: ClaudiverseServer.Trello.Finch},
       {Finch, name: ClaudiverseServer.Zai.Finch},
@@ -50,12 +52,16 @@ defmodule ClaudiverseServer.Application do
       {DynamicSupervisor, name: ClaudiverseServer.Proxy.Supervisor, strategy: :one_for_one},
       # The pool credential pooled proxy seats go out with (Proxy.Credentials).
       ClaudiverseServer.Proxy.Credentials,
+      # Which pool account holds each server-side thread (Proxy.Threads).
+      ClaudiverseServer.Proxy.Threads,
       # The Z.ai plan key GLM requests go out with (Proxy.ZaiKeys).
       ClaudiverseServer.Proxy.ZaiKeys,
       # What each GLM/DeepSeek provider delivered: size limits and estimates (Proxy.GlmRoutes).
       ClaudiverseServer.Proxy.GlmRoutes,
       # Per-seat/fleet/account usage of the calls the proxy carries (UsageStats).
       ClaudiverseServer.UsageStats,
+      # The weekly work/other report and its cache (UsageStats.Weekly).
+      ClaudiverseServer.UsageStats.Weekly,
       # Live channel streams and held questions, per seat (SeatLinks).
       ClaudiverseServer.SeatLinks,
       # AskUserQuestion holds the mod polls, and answers between its polls.
@@ -73,6 +79,8 @@ defmodule ClaudiverseServer.Application do
       {:live, ClaudiverseServer.AutoResume.Server},
       # Reads GitHub for the gh: titles seats watch (GitHub.Poller).
       {:live, ClaudiverseServer.GitHub.Poller},
+      # Reads Forgejo/Gitea servers for the fj: titles seats watch (Forge.Poller).
+      {:live, ClaudiverseServer.Forge.Poller},
       # Reads Trello for the trello: titles seats watch (Trello.Poller).
       {:live, ClaudiverseServer.Trello.Poller},
       # Reads the Z.ai Coding Plan keys' quota (Zai.QuotaPoller).

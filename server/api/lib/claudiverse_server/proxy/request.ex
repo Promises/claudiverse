@@ -16,6 +16,76 @@ defmodule ClaudiverseServer.Proxy.Request do
   def route(parts, headers), do: {header(headers, "x-claudiverse-seat"), "/" <> Enum.join(parts, "/")}
 
   @doc """
+  What a proxied path is, the one place the proxy asks (ProxyPlug matches no
+  path itself):
+
+  - `:messages`: exactly `/v1/messages`, a model call (generation);
+  - `{:thread, id, :create | :continue | :unknown}`:
+    `/v1/messages/threads/<id>/messages`, a model call on a server-side
+    conversation thread at Anthropic; the kind is the body's top-level
+    `"thread"."type"`;
+  - `:side`: any other `/v1/messages/...` (count_tokens, batches,
+    evaluate_safeguards, cache_touch, and whatever comes next);
+  - `:other`: everything else.
+
+  A query string, should one be passed in, is ignored (`route/2` builds the
+  path from path segments, so `?beta=true` is not in it).
+
+  MEASURED (2.1.352's binary, 2026-12-18): the path template
+  `/v1/messages/threads/{id}/messages`, the body fragments
+  `"thread":{"type":"create"}` and `"thread":{"type":"continue","speed":`, and
+  the `message-threads-2026-12-01` beta. ASSUMED, no real request seen yet:
+  that `thread` is a top-level key of the body, and that the id in the path is
+  the whole thread identity.
+  """
+  def endpoint(path, body \\ nil)
+
+  def endpoint(path, body) when is_binary(path) do
+    case path |> String.split("?", parts: 2) |> hd() do
+      "/v1/messages" ->
+        :messages
+
+      "/v1/messages/threads/" <> rest ->
+        case String.split(rest, "/") do
+          [id, "messages"] when id != "" -> {:thread, id, thread_kind(body)}
+          _ -> :side
+        end
+
+      "/v1/messages/" <> _ ->
+        :side
+
+      _ ->
+        :other
+    end
+  end
+
+  def endpoint(_, _), do: :other
+
+  @doc "Whether a path is auto mode's safety check, `/v1/messages/evaluate_safeguards` (a billed side call)."
+  def safeguards?(path) when is_binary(path),
+    do: path |> String.split("?", parts: 2) |> hd() == "/v1/messages/evaluate_safeguards"
+
+  def safeguards?(_), do: false
+
+  @doc "Whether an `endpoint/2` is a model call: a turn, a compaction, a subagent's or a title's."
+  def generation?(:messages), do: true
+  def generation?({:thread, _, _}), do: true
+  def generation?(_), do: false
+
+  # Decoded, unlike the main-loop test: a thread body may hold tool inputs (raw
+  # JSON objects, not strings), so a byte match could find a nested
+  # `"thread":{...}`. Thread requests are the only ones that pay for it.
+  defp thread_kind(body) when is_binary(body) and body != "" do
+    case Jason.decode(body) do
+      {:ok, %{"thread" => %{"type" => "create"}}} -> :create
+      {:ok, %{"thread" => %{"type" => "continue"}}} -> :continue
+      _ -> :unknown
+    end
+  end
+
+  defp thread_kind(_), do: :unknown
+
+  @doc """
   main | subagent | auxiliary | compaction | workflow | probe.
 
   Upstream's own label comes first: with `CLAUDE_CODE_GATEWAY_HINT_HEADERS`

@@ -50,6 +50,9 @@ x-server: &server
     PHX_SCHEME: ${PHX_SCHEME:-http}
     PHX_URL_PORT: ${PHX_URL_PORT:-${PORT:-4000}}
     CHECK_ORIGIN: ${CHECK_ORIGIN:-false}
+    # The web panel's own base URL (e.g. http://host:4080), told to the apps so
+    # they can link to its pages (/stats). Empty = unknown: apps fall back.
+    WEB_URL: ${WEB_URL:-}
     POOL_SIZE: ${POOL_SIZE:-5}
     # The proxy's address on the backend network: requests from it carry the
     # client's own address in X-Forwarded-For (ClaudiverseServerWeb.ClientIp).

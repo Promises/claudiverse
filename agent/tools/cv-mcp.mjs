@@ -18,6 +18,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import * as cv from "./cv-core.mjs";
 import * as trello from "./cv-trello.mjs";
+import { forgeSubscriptionLines } from "./cv-forge.mjs";
 import { allowedGroup } from "./cv-policy.mjs";
 import * as sched from "./cv-schedules.mjs";
 import { execFile } from "node:child_process";
@@ -220,7 +221,7 @@ server.registerTool(
   "cv_subscribe",
   {
     description:
-      "Subscribe THIS orchestrator to watch the given session titles. When a watched session finishes a turn (turn_complete) or poses an AskUserQuestion, you are pinged — a turn is injected into you once you're idle. React to those pings; DO NOT poll. Include the reserved title \"@pool\" to be pinged when the Anthropic account pool switches account (a failover, or a fleet-wide switch), and when an account needs re-auth or is re-authorized; \"@pool:reset\" when an account's weekly limit resets, \"@pool:capped\" when one reaches 100% weekly (add \":session\" to either for the 5-hour limit instead), \"@pool:step:10\" or \"@pool:step:5\" when an account's weekly usage crosses each multiple of 10 or 5, or \"@pool:*\" for all the weekly ones, the switches and the re-auth events. GitHub (read with the operator's tokens; pings carry metadata only, never comment text: read details yourself with gh): \"gh:owner/repo\" for its pull requests and issues (opened, closed, merged, commented, reviewed, checks passed/failed), \"gh:owner/repo:prs\" or \":issues\" for one kind, \"gh:owner/repo#123\" for one thread, \"gh:owner/repo:releases\" for a release published or a prerelease promoted (a plain repo watch never pings on releases), \"gh:owner/repo:stable-releases\" without prereleases, either with \":<tag pattern>\" such as \"gh:owner/repo:stable-releases:sdk-v*\", \"gh:@me\" for what newly awaits you (a review requested, assigned, mentioned), \"@github\" for a token refused or about to expire. Trello (read with the operator's tokens; pings carry metadata only, never a comment or description: a board or card is the 8-character shortLink in its URL, trello.com/b/<board> or trello.com/c/<card>): \"trello:<board>\" for its cards (created, moved between lists, commented, archived/unarchived, due date set/changed/completed, member added/removed, renamed), \"trello:<board>:<list id>\" for one list (ids from cv_trello_boards board=…), \"trello:card/<card>\" for one card, \"trello:@me\" for what newly involves you (added to a card, mentioned), \"@trello\" for a token Trello refused. mode \"add\" or \"remove\" changes your list by these titles; \"replace\" (the default) sets it to exactly these. The result names the previous list and anything dropped.",
+      "Subscribe THIS orchestrator to watch the given session titles. When a watched session finishes a turn (turn_complete) or poses an AskUserQuestion, you are pinged — a turn is injected into you once you're idle. React to those pings; DO NOT poll. Include the reserved title \"@pool\" to be pinged when the Anthropic account pool switches account (a failover, or a fleet-wide switch), and when an account needs re-auth or is re-authorized; \"@pool:reset\" when an account's weekly limit resets, \"@pool:capped\" when one reaches 100% weekly (add \":session\" to either for the 5-hour limit instead), \"@pool:step:10\" or \"@pool:step:5\" when an account's weekly usage crosses each multiple of 10 or 5, or \"@pool:*\" for all the weekly ones, the switches and the re-auth events. GitHub (read with the operator's tokens; pings carry metadata only, never comment text: read details yourself with gh): \"gh:owner/repo\" for its pull requests and issues (opened, closed, merged, commented, reviewed, checks passed/failed), \"gh:owner/repo:prs\" or \":issues\" for one kind, \"gh:owner/repo#123\" for one thread, \"gh:owner/repo:releases\" for a release published or a prerelease promoted (a plain repo watch never pings on releases), \"gh:owner/repo:stable-releases\" without prereleases, either with \":<tag pattern>\" such as \"gh:owner/repo:stable-releases:sdk-v*\", \"gh:@me\" for what newly awaits you (a review requested, assigned, mentioned), \"@github\" for a token refused or about to expire. Forgejo/Gitea (read with the operator's token for the host if there is one, else without, so a public repository; pings carry metadata only): \"fj:<host>/owner/repo\" for its pull requests and issues (opened, closed, merged, commented, reviewed, new commits, checks passed/failed, merge queue passed/failed), \"fj:<host>/owner/repo:prs\" or \":issues\" for one kind, \"fj:<host>/owner/repo#123\" for one thread (<host> with \":port\" if it has one), \"@forge\" for a token a forge refused. Trello (read with the operator's tokens; pings carry metadata only, never a comment or description: a board or card is the 8-character shortLink in its URL, trello.com/b/<board> or trello.com/c/<card>): \"trello:<board>\" for its cards (created, moved between lists, commented, archived/unarchived, due date set/changed/completed, member added/removed, renamed), \"trello:<board>:<list id>\" for one list (ids from cv_trello_boards board=…), \"trello:card/<card>\" for one card, \"trello:@me\" for what newly involves you (added to a card, mentioned), \"@trello\" for a token Trello refused. mode \"add\" or \"remove\" changes your list by these titles; \"replace\" (the default) sets it to exactly these. The result names the previous list and anything dropped.",
     inputSchema: {
       watch: z.array(z.string()).describe("session titles to watch"),
       mode: z.enum(["replace", "add", "remove"]).optional().describe("replace (default) | add | remove"),
@@ -273,6 +274,19 @@ server.registerTool(
     const want = (q ?? "").toLowerCase();
     const hits = (repos ?? []).filter((r) => r.repo.toLowerCase().includes(want));
     return text(hits.length ? hits.map((r) => `${r.repo} — ${r.token.label} (${r.token.kind})`).join("\n") : "(no repositories match)");
+  }
+);
+
+server.registerTool(
+  "cv_forge_subscriptions",
+  {
+    description:
+      "What your user's seats watch on Forgejo/Gitea servers (fj: titles, @forge), which seats, and how each repository is read: with the operator's token for its host, or without one (then only a public repository reads). Subscribe with cv_subscribe.",
+    inputSchema: {},
+  },
+  async () => {
+    const { subscriptions } = await cv.forgeSubscriptions();
+    return text(forgeSubscriptionLines(subscriptions));
   }
 );
 

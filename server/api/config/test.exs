@@ -48,6 +48,8 @@ config :claudiverse_server, ClaudiverseServer.AutoResume, enabled: false, track:
 
 # Tests read GitHub by hand (GitHub.Poller.poll_repo/3 …) from a local stand-in.
 config :claudiverse_server, ClaudiverseServer.GitHub.Poller, enabled: false
+# And forges (Forge.Poller.poll_repo/5), the same way.
+config :claudiverse_server, ClaudiverseServer.Forge.Poller, enabled: false
 # And Trello (Trello.Poller.poll_board/3 …), the same way.
 config :claudiverse_server, ClaudiverseServer.Trello.Poller, enabled: false
 # Tests run AutoRestart.Job.tick/0 by hand.

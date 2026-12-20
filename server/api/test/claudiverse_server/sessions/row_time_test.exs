@@ -49,6 +49,34 @@ defmodule ClaudiverseServer.Sessions.RowTimeTest do
     assert agent_row["message"]["timestamp"] == agent_row["timestamp"]
   end
 
+  test "the agent buffer is the newest agent_* rows of every type, newest first, other rows left out", %{session: session} do
+    types = ~w(agent_started agent_message assistant agent_turn_complete agent_message user agent_ended agents agent_message)
+
+    for {type, seq} <- Enum.with_index(types, 100) do
+      {:ok, _} = Sessions.create_message(%{type: type, payload: row("r#{seq}", %{"type" => type}), sequence: seq, session_id: session.id})
+    end
+
+    rows = Sessions.recent_agent_payloads(session.id, 5)
+    assert Enum.map(rows, & &1["uuid"]) == ~w(r108 r107 r106 r104 r103)
+    assert Enum.all?(rows, &(&1["type"] not in ["assistant", "user"]))
+    assert length(Sessions.recent_agent_payloads(session.id, 50)) == 7
+  end
+
+  test "the replay read is bounded: rows far behind a run of stream events are not read", %{session: session} do
+    {:ok, _} = Sessions.create_message(%{type: "assistant", payload: row("old"), sequence: 1, session_id: session.id})
+
+    # 2 wanted rows look back at most 2 × 40 sequence numbers; 100 stream
+    # events after "old" put it out of reach.
+    for seq <- 2..101,
+        do: {:ok, _} = Sessions.create_message(%{type: "stream_event", payload: %{"type" => "stream_event"}, sequence: seq, session_id: session.id})
+
+    {:ok, _} = Sessions.create_message(%{type: "assistant", payload: row("new"), sequence: 102, session_id: session.id})
+
+    assert Enum.map(Sessions.recent_payloads(session.id, 2), & &1["uuid"]) == ["new"]
+    # A wide enough window still finds both, newest first.
+    assert Enum.map(Sessions.recent_payloads(session.id, 3), & &1["uuid"]) == ["new", "old"]
+  end
+
   test "a row stored with no time replays with the time it was stored", %{session: session} do
     {:ok, stored} = Sessions.create_message(%{type: "assistant", payload: row("old"), sequence: 0, session_id: session.id})
 

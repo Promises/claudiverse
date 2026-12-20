@@ -36,4 +36,25 @@ defmodule ClaudiverseServerWeb.NotifySubscribeTest do
     sub(ctx, %{"watch" => ["other"], "mode" => "add"})
     assert [%{title: "src"}] = Router.peek(ctx.title)
   end
+
+  test "a title no longer watched drops its queued forge/GitHub/Trello pings; other pings stay", ctx do
+    fj = "fj:forge.example.com/Org/Repo#5"
+    sub(ctx, %{"watch" => [fj, "gh:org/repo"]})
+
+    queued = [
+      %{title: fj, kind: "forge", host: "forge.example.com", text: "FJ PR merge queue passed"},
+      %{title: "gh:org/repo", kind: "github", text: "GH PR merged"},
+      %{title: "someone", kind: "direct", text: "a direct message"}
+    ]
+
+    :sys.replace_state(Router, fn st -> update_in(st, [:listeners, ctx.title], &%{&1 | queue: queued, session_id: nil}) end)
+
+    # OpenRAC#1390 (2026-12-20): unsubscribed while a ping for it was queued.
+    sub(ctx, %{"watch" => [fj], "mode" => "remove"})
+    assert Enum.map(Router.peek(ctx.title), & &1.title) == ["gh:org/repo", "someone"]
+
+    # A replace that drops the GitHub title too: only the direct message is left.
+    sub(ctx, %{"watch" => ["other"]})
+    assert Enum.map(Router.peek(ctx.title), & &1.title) == ["someone"]
+  end
 end

@@ -224,6 +224,38 @@ Purpose: where each GitHub source was read up to (`GitHub.Poller`), so a restart
 
 Indexes: unique `(user_id, source)`.
 
+### `forge_tokens`
+
+Purpose: the operator's Forgejo/Gitea tokens (`Forge`), per forge, and what the forge said about each at its last check. Schema `Forge.Token`. Feature page: [forge.md](forge.md).
+
+| Column | Type | Null / default |
+|---|---|---|
+| `user_id` | references `users` | not null; `on_delete: :delete_all` |
+| `base_url` | string | not null; `scheme://host[:port]`, normalised |
+| `label` | string | not null |
+| `token` | binary | not null; AES-256-GCM ciphertext (`Vault`, associated data `forge_tokens.v1`) |
+| `login` | string | the forge account (`GET /api/v1/user`) |
+| `version` | string | the forge's version (`GET /api/v1/version`) |
+| `status` | string | not null, default `ok`; `unauthorized`, `error` |
+| `last_error` | string | |
+| `checked_at` | utc_datetime | |
+| `inserted_at`, `updated_at` | naive_datetime | not null |
+
+Indexes: unique `(user_id, base_url, label)`.
+
+### `forge_cursors`
+
+Purpose: where each watched Forgejo/Gitea repository was read up to (`Forge.Poller`), so a restart fires nothing twice. Schema `Forge.Cursor`. Feature page: [forge.md](forge.md).
+
+| Column | Type | Null / default |
+|---|---|---|
+| `user_id` | references `users` | not null; `on_delete: :delete_all` |
+| `key` | string | not null; `host/owner/repo`, as the watch title spells it |
+| `state` | map | not null, default `{}`; the window's end `since`, the `open` pull requests (number, title, head), and `ci` per tracked pull request (head `sha`, `state`, `queue`, `seen_at`, `left_at`) |
+| `inserted_at`, `updated_at` | naive_datetime | not null |
+
+Indexes: unique `(user_id, key)`.
+
 ### `usage_samples`
 
 Purpose: the account pool's usage history (`AnthropicAuths.UsageHistory`), one row per account per usage reading, thinned as it ages. Schema `AnthropicAuths.UsageSample`. Feature page: [account-pool.md](account-pool.md).

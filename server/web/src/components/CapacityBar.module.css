@@ -1,0 +1,208 @@
+/* The capacity bar (CapacityBar.tsx): subscriptions end to end, use filled from the left. */
+
+.bar {
+  margin: 0;
+}
+
+.heading {
+  font-weight: 600;
+  color: var(--text-heading);
+  margin-bottom: 0.4rem;
+}
+
+.small .heading {
+  font-size: 0.9rem;
+}
+
+/* Segment names above the bar, each as wide as its segment. */
+.labels {
+  display: flex;
+  margin-bottom: 0.25rem;
+}
+
+.segmentLabel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0 0.35rem;
+  border-left: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.segmentLabel:first-child {
+  border-left: none;
+  padding-left: 0;
+}
+
+.labelOperatorStart {
+  border-left: 2px solid var(--text-heading);
+}
+
+/* An account name is one word: on a narrow segment it is cut with an ellipsis,
+   never broken mid-word ("PERSONA / L" at phone width). */
+.segmentName {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-heading);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.small .segmentName {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.segmentHint {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.track {
+  position: relative;
+  border-radius: 6px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.large .track {
+  height: 2.5rem;
+}
+
+.small .track {
+  height: 1.25rem;
+}
+
+.compact .track {
+  height: 0.9rem;
+}
+
+.workFill,
+.otherFill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+}
+
+.workFill {
+  background: var(--usage-work);
+}
+
+.otherFill {
+  background: var(--usage-other);
+}
+
+/* Dividers between the subscriptions, over the fill. */
+.segments {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+
+.segment {
+  height: 100%;
+  border-left: 2px solid var(--bg);
+}
+
+.segment:first-child {
+  border-left: none;
+}
+
+/* Where work's own capacity ends. */
+.operatorStart {
+  border-left: 3px solid var(--text-heading);
+}
+
+.hatched {
+  background: repeating-linear-gradient(
+    45deg,
+    transparent 0 6px,
+    var(--border) 6px 9px
+  );
+}
+
+.sentence {
+  margin: 0.5rem 0 0;
+  color: var(--text-heading);
+  font-variant-numeric: tabular-nums;
+}
+
+.large .sentence {
+  font-size: 1.05rem;
+}
+
+.small .sentence,
+.compact .sentence {
+  font-size: 0.85rem;
+}
+
+.over {
+  margin: 0.2rem 0 0;
+  color: var(--err-fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.small .over,
+.compact .over {
+  font-size: 0.85rem;
+}
+
+.note {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.legendItem {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.swatch {
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 2px;
+}
+
+.swatchWork {
+  background: var(--usage-work);
+}
+
+.swatchOther {
+  background: var(--usage-other);
+}
+
+@media (max-width: 40rem) {
+  .segmentLabel {
+    padding: 0 0.2rem;
+  }
+
+  .segmentName {
+    font-size: 0.65rem;
+    letter-spacing: 0;
+  }
+
+  .segmentHint {
+    font-size: 0.6rem;
+  }
+}

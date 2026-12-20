@@ -8,6 +8,13 @@ defmodule ClaudiverseServerWeb.UsageStatsController do
   day for one row per group per bucket. Answers `{by, since, until, rows}`,
   each row `{key, requests, errors, input_tokens, cache_read_tokens,
   cache_write_tokens, output_tokens, cost_usd, share[, bucket]}`.
+
+  `GET /api/usage/stats?week=YYYY-MM-DD` — the week holding that date
+  (default today; Monday to Monday in the operator's zone) and the week
+  before it: work against other use, who paid, per fleet, seat, runner slot,
+  account and provider (UsageStats.Weekly.report/3). 400 for a date that is
+  not one.
+  Any token may read either, as `GET /api/anthropic_auths`.
   """
   use ClaudiverseServerWeb, :controller
 
@@ -27,6 +34,28 @@ defmodule ClaudiverseServerWeb.UsageStatsController do
       {:error, why} -> conn |> put_status(:bad_request) |> json(%{error: why})
     end
   end
+
+  def weekly(conn, params) do
+    case week(params["week"]) do
+      {:ok, date} ->
+        report = UsageStats.Weekly.report(conn.assigns.current_user.id, date)
+        # Where the web panel is, so an app can link to its /stats page.
+        json(conn, Map.put(report, :web_url, Application.get_env(:claudiverse_server, :web_url)))
+      {:error, why} -> conn |> put_status(:bad_request) |> json(%{error: why})
+    end
+  end
+
+  defp week(nil), do: {:ok, nil}
+  defp week(""), do: {:ok, nil}
+
+  defp week(s) when is_binary(s) do
+    case Date.from_iso8601(s) do
+      {:ok, date} -> {:ok, date}
+      _ -> {:error, "week is a date, YYYY-MM-DD"}
+    end
+  end
+
+  defp week(_), do: {:error, "week is a date, YYYY-MM-DD"}
 
   defp time(nil, default), do: {:ok, default}
 

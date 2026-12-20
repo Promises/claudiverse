@@ -451,9 +451,19 @@ defmodule ClaudiverseServer.Sessions do
   """
   @agent_types ~w(agent_started agent_message agent_turn_complete agent_ended agents)
 
+  # How far back (in sequence numbers, per wanted row) the replay read looks.
+  # A busy seat stores many stream_event rows between the messages it replays;
+  # an unbounded read walked back through all of them (11.7 s on 2026-12-20,
+  # holding the database). Best effort: a seat whose newest messages are this
+  # thin gets a shorter replay, never a long read.
+  @replay_scan_factor 40
+
   def recent_payloads(session_id, limit) do
+    floor = next_sequence(session_id) - limit * @replay_scan_factor
+
     from(m in Message,
-      where: m.session_id == ^session_id and m.type not in ["stream_event", "background_tasks", "prompt_queue"] and m.type not in @agent_types,
+      where: m.session_id == ^session_id and m.sequence > ^floor,
+      where: m.type not in ["stream_event", "background_tasks", "prompt_queue"] and m.type not in @agent_types,
       order_by: [desc: m.sequence],
       limit: ^limit,
       select: {m.payload, m.inserted_at}
@@ -462,16 +472,31 @@ defmodule ClaudiverseServer.Sessions do
     |> Enum.map(&timed_payload/1)
   end
 
-  @doc "A seat's newest `limit` agent_* rows (Room's agent buffer, newest first)."
+
+  @doc """
+  A seat's newest `limit` agent_* rows (Room's agent buffer, newest first).
+
+  One read per type, merged here: each is a range read on
+  (session_id, type, sequence). A single `type IN (...)` read was planned on
+  (session_id, sequence) to skip the sort, so it walked back through the
+  session's whole history, payloads included: 23 s and 34 s on 2026-12-18 for
+  seats with 58k-82k messages, holding the database until the live copy lost
+  its lease.
+  """
   def recent_agent_payloads(session_id, limit) do
-    from(m in Message,
-      where: m.session_id == ^session_id and m.type in @agent_types,
-      order_by: [desc: m.sequence],
-      limit: ^limit,
-      select: {m.payload, m.inserted_at}
-    )
-    |> Repo.all()
-    |> Enum.map(&timed_payload/1)
+    @agent_types
+    |> Enum.flat_map(fn type ->
+      from(m in Message,
+        where: m.session_id == ^session_id and m.type == ^type,
+        order_by: [desc: m.sequence],
+        limit: ^limit,
+        select: {m.sequence, m.payload, m.inserted_at}
+      )
+      |> Repo.all()
+    end)
+    |> Enum.sort_by(fn {sequence, _, _} -> sequence end, :desc)
+    |> Enum.take(limit)
+    |> Enum.map(fn {_, payload, inserted_at} -> timed_payload({payload, inserted_at}) end)
   end
 
   # A row stored before the Room stamped arrival times reads its stored time.

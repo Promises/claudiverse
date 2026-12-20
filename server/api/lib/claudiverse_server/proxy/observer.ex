@@ -248,7 +248,7 @@ defmodule ClaudiverseServer.Proxy.Observer do
 
   defp on_request(state, %{class: class} = info) when class in ["main", "subagent"] do
     thread = thread_key(class, info.agent_id)
-    {items, reset, first?, threads} = new_items(state.threads, thread, info.messages)
+    {items, reset, first?, threads} = new_items(state.threads, thread, info.messages, Map.get(info, :thread))
     state = %{state | threads: threads}
 
     state =
@@ -279,7 +279,16 @@ defmodule ClaudiverseServer.Proxy.Observer do
   # request is new; the rest is history. The assistant reply to the previous
   # request was mirrored from its response, so only user-side items — prompts,
   # tool results, channel messages — are taken from the request.
-  defp new_items(threads, key, messages) do
+  #
+  # A server-side thread's continue (ProxyPlug, Proxy.Threads) may carry only
+  # the messages new since the last request (ASSUMED, not measured): its
+  # length says nothing about the history, so it is never a context reset, the
+  # newest user message is what prompted it, and the history length the next
+  # full request is compared with is left as it was.
+  defp new_items(threads, _key, messages, :continue),
+    do: {Enum.flat_map(last_user(messages), &operator_view/1), false, false, threads}
+
+  defp new_items(threads, key, messages, _thread) do
     len = length(messages)
 
     {items, reset, first?} =

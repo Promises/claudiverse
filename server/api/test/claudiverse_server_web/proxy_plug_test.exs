@@ -19,6 +19,7 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest.MockUpstream do
       case {scenario, bearer} do
         # API-key accounts: KEY-SPENT is past its spend limit, KEY-REVOKED gone.
         {"pool" <> _, nil} when api_key == "KEY-SPENT" -> "400-spend"
+        {"pool" <> _, nil} when api_key == "KEY-SPENT-NODATE" -> "400-spend-nodate"
         {"pool" <> _, nil} when api_key == "KEY-REVOKED" -> "401"
         {"pool-bad-request", _} -> "400-invalid"
         {"pool", "Bearer TOKEN-AAA"} -> "429-exhausted"
@@ -56,9 +57,18 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest.MockUpstream do
           message: "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC."}})
         conn |> put_resp_content_type("application/json") |> send_resp(400, b)
 
+      {_, "400-spend-nodate"} ->
+        b = Jason.encode!(%{type: "error", error: %{type: "invalid_request_error",
+          message: "You have reached your specified API usage limits."}})
+        conn |> put_resp_content_type("application/json") |> send_resp(400, b)
+
       {_, "400-invalid"} ->
         b = Jason.encode!(%{type: "error", error: %{type: "invalid_request_error", message: "max_tokens: 9999999 > 128000"}})
         conn |> put_resp_content_type("application/json") |> send_resp(400, b)
+
+      {_, "json-usage"} ->
+        b = Jason.encode!(%{result: "allow", usage: %{input_tokens: 21, output_tokens: 3}})
+        conn |> put_resp_content_type("application/json") |> send_resp(200, b)
 
       {_, "401"} ->
         b = Jason.encode!(%{type: "error", error: %{type: "authentication_error", message: "invalid x-api-key"}})
@@ -249,7 +259,7 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
         })
       end)
 
-    url = "#{ctx.base}/proxy/seat/#{Keyword.get(opts, :seat, "seat-a")}/v1/messages?beta=true"
+    url = "#{ctx.base}/proxy/seat/#{Keyword.get(opts, :seat, "seat-a")}#{Keyword.get(opts, :path, "/v1/messages?beta=true")}"
     {:ok, resp} = Finch.build(:post, url, headers, body) |> Finch.request(ClaudiverseServer.Proxy.Finch)
     resp
   end
@@ -931,6 +941,41 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
     assert Repo.get!(AnthropicAuth, other.id).status == "available"
   end
 
+  test "a spend refusal naming no date cools the key until its billing day, else the 1st", ctx do
+    # A billing day about 10 days ahead (this month's or next month's:
+    # next_billing_reset/2 says which, and is tested on its own), never the
+    # 1st, which the fallback would give too and so could not tell apart.
+    ahead = Date.utc_today() |> Date.add(10)
+    day = if ahead.day == 1, do: 2, else: ahead.day
+    dated = pool_key!("Paid", 1000, "KEY-SPENT-NODATE", %{billing_day: day})
+    undated = pool_key!("Paid-2", 1001, "KEY-SPENT-NODATE")
+    pool_key!("Paid-3", 1002, "KEY-OK")
+
+    assert send_msgs(ctx, "s-spend-nodate", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+    assert upstream_auth() |> Enum.map(&elem(&1, 1)) == ["KEY-SPENT-NODATE", "KEY-SPENT-NODATE", "KEY-OK"]
+
+    dated = Repo.get!(AnthropicAuth, dated.id)
+    expected = AnthropicAuths.next_billing_reset(DateTime.utc_now(), day)
+    assert {dated.status, dated.cooldown_until} == {"cooling_down", expected}
+    assert expected.day == day and DateTime.diff(expected, DateTime.utc_now(), :day) in 8..11
+
+    # No billing day: the unknown-day fallback, the 1st of next month.
+    first = Date.utc_today() |> Date.end_of_month() |> Date.add(1)
+    assert Repo.get!(AnthropicAuth, undated.id).cooldown_until == DateTime.new!(first, ~T[00:00:00], "Etc/UTC")
+  end
+
+  test "a spend refusal on the key's own billing day retries in an hour, not a month later", ctx do
+    today = Date.utc_today().day
+    key = pool_key!("Paid", 1000, "KEY-SPENT-NODATE", %{billing_day: today})
+    pool_key!("Paid-2", 1001, "KEY-OK")
+
+    assert send_msgs(ctx, "s-spend-today", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+
+    key = Repo.get!(AnthropicAuth, key.id)
+    assert key.status == "cooling_down"
+    assert DateTime.diff(key.cooldown_until, DateTime.utc_now()) in 3_500..3_700
+  end
+
   test "with nowhere to move, the spend refusal reaches the seat as the API gave it", ctx do
     pool_key!("Paid", 1000, "KEY-SPENT")
     resp = send_msgs(ctx, "s-spend1", [user_msg("hi")], pooled(scenario: "pool"))
@@ -1045,6 +1090,213 @@ defmodule ClaudiverseServerWeb.ProxyPlugTest do
 
     assert [%{seat: "seat-a", provider: "anthropic", account: "Work", model: "claude-test", input_tokens: 10, output_tokens: 7, status: 200},
             %{account: "own login", status: 200}] = rows
+  end
+
+
+  # --- /v1/messages/... paths and server-side threads (Request.endpoint, Proxy.Threads)
+
+  test "endpoint: one classifier for every /v1/messages path, query or not" do
+    for q <- ["", "?beta=true"] do
+      assert Request.endpoint("/v1/messages" <> q) == :messages
+      assert Request.endpoint("/v1/messages/count_tokens" <> q) == :side
+      assert Request.endpoint("/v1/messages/batches" <> q) == :side
+      assert Request.endpoint("/v1/messages/batches/msgbatch_1/results" <> q) == :side
+      assert Request.endpoint("/v1/messages/evaluate_safeguards" <> q) == :side
+      assert Request.endpoint("/v1/messages/cache_touch" <> q) == :side
+      assert Request.endpoint("/v1/messagesX" <> q) == :other
+      assert Request.endpoint("/api/hello" <> q) == :other
+      assert Request.endpoint("/v1/messages/threads/th_1/messages" <> q, ~s({"model":"m","thread":{"type":"create"}})) == {:thread, "th_1", :create}
+      assert Request.endpoint("/v1/messages/threads/th_1/messages" <> q, ~s({"thread":{"type":"continue","speed":"fast"},"model":"m"})) == {:thread, "th_1", :continue}
+    end
+
+    # The kind is the TOP-LEVEL thread's, not a nested object that looks like one.
+    nested = Jason.encode!(%{model: "m", messages: [%{role: "assistant", content: [%{type: "tool_use", input: %{thread: %{type: "create"}}}]}]})
+    assert Request.endpoint("/v1/messages/threads/th_1/messages", nested) == {:thread, "th_1", :unknown}
+    assert Request.endpoint("/v1/messages/threads/th_1/messages", "not json") == {:thread, "th_1", :unknown}
+    assert Request.endpoint("/v1/messages/threads/th_1/messages") == {:thread, "th_1", :unknown}
+    # Other thread-shaped paths are side calls, not model calls.
+    assert Request.endpoint("/v1/messages/threads/th_1") == :side
+    assert Request.endpoint("/v1/messages/threads//messages") == :side
+    assert Request.generation?({:thread, "th_1", :continue}) and Request.generation?(:messages)
+    refute Request.generation?(:side) or Request.generation?(:other)
+    assert Request.safeguards?("/v1/messages/evaluate_safeguards?beta=true")
+    refute Request.safeguards?("/v1/messages/count_tokens")
+  end
+
+  defp thread_body(kind, opts \\ []) do
+    thread = if kind == :create, do: %{type: "create"}, else: %{type: "continue", speed: "normal"}
+
+    Jason.encode!(%{
+      model: Keyword.get(opts, :model, "claude-test"),
+      max_tokens: 1000,
+      stream: true,
+      tools: @tools,
+      thread: thread,
+      messages: [user_msg("hi")],
+      metadata: %{user_id: Jason.encode!(%{device_id: "d", account_uuid: "acct-1"})}
+    })
+  end
+
+  defp send_thread(ctx, id, kind, opts \\ []) do
+    send_msgs(ctx, "s-thread-#{id}", [], Keyword.merge([path: "/v1/messages/threads/#{id}/messages?beta=true", body_override: thread_body(kind, opts)], opts))
+  end
+
+  defp usage_rows do
+    ClaudiverseServer.UsageStats.flush()
+    Repo.all(from r in ClaudiverseServer.UsageStats.Record, order_by: r.id)
+  end
+
+  setup do
+    ClaudiverseServer.Proxy.Threads.reset()
+    :ok
+  end
+
+  test "a thread request is a model call: recorded and observed; count_tokens is neither", ctx do
+    pool_account!("Work", 10, "TOKEN-BBB")
+    assert send_thread(ctx, "th_rec", :create, pooled(scenario: "pool")).status == 200
+    assert_receive {:upstream_saw, %{path: "/v1/messages/threads/th_rec/messages", query: "beta=true"}}
+    assert [%{account: "Work", input_tokens: 10, output_tokens: 7, status: 200}] = usage_rows()
+    eventually(fn -> proxy_session("s-thread-th_rec") != nil end)
+
+    resp = send_msgs(ctx, "s-count", [user_msg("hi")], pooled(scenario: "pool", path: "/v1/messages/count_tokens?beta=true"))
+    assert resp.status == 200
+    assert_receive {:upstream_saw, %{path: "/v1/messages/count_tokens"}}
+    assert length(usage_rows()) == 1, "count_tokens was recorded as a model call"
+    Process.sleep(150)
+    assert proxy_session("s-count") == nil, "count_tokens was observed as a turn"
+  end
+
+  test "a pinned thread's continue goes to its account even when the pool has moved on", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    pool_account!("Work", 20, "TOKEN-BBB")
+    assert send_thread(ctx, "th_pin", :create, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+
+    # The pool's current account becomes Work.
+    a |> Ecto.Changeset.change(priority: 30) |> Repo.update!()
+    ClaudiverseServer.Proxy.Credentials.reset()
+    assert send_msgs(ctx, "s-plain", [user_msg("hi")], pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-BBB"]
+
+    assert send_thread(ctx, "th_pin", :continue, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+
+    # Control: an unpinned continue goes to the current lease.
+    assert send_thread(ctx, "th_other", :continue, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-BBB"]
+  end
+
+  test "a continue whose account is cooling gets a 404 not_found_error; nothing goes to another", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    pool_account!("Work", 20, "TOKEN-BBB")
+    assert send_thread(ctx, "th_cool", :create, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+
+    a |> Ecto.Changeset.change(cooled()) |> Repo.update!()
+    ClaudiverseServer.Proxy.Credentials.reset()
+
+    resp = send_thread(ctx, "th_cool", :continue, pooled(scenario: "text"))
+    assert resp.status == 404
+    assert %{"type" => "error", "error" => %{"type" => "not_found_error", "message" => "cv-proxy: thread th_cool is held by an account" <> _}} = Jason.decode!(resp.body)
+    assert upstream_bearers() == []
+
+    # A create is not pinned to anything yet: it goes to the current lease.
+    assert send_thread(ctx, "th_cool", :create, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-BBB"]
+  end
+
+  test "a limit-reached 429 on a thread continue cools the account and answers 404, no failover", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    b = pool_account!("Work", 20, "TOKEN-BBB")
+    assert send_thread(ctx, "th_429", :create, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+
+    # "pool": TOKEN-AAA answers 429 rejected with a reset two hours out.
+    resp = send_thread(ctx, "th_429", :continue, pooled(scenario: "pool"))
+    assert resp.status == 404
+    assert %{"error" => %{"type" => "not_found_error"}} = Jason.decode!(resp.body)
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+    assert Repo.get!(AnthropicAuth, a.id).status == "cooling_down"
+    assert Repo.get!(AnthropicAuth, b.id).status == "available"
+
+    # Control: a plain request on the same scenario fails over as before.
+    # Re-read: the struct in hand still says "available", so a change to it would write nothing.
+    Repo.get!(AnthropicAuth, a.id) |> Ecto.Changeset.change(status: "available", cooldown_until: nil) |> Repo.update!()
+    ClaudiverseServer.Proxy.Credentials.reset()
+    assert send_msgs(ctx, "s-plain-429", [user_msg("hi")], pooled(scenario: "pool")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA", "Bearer TOKEN-BBB"]
+  end
+
+  test "a pinned account that is not the current lease is still cooled by its 429", ctx do
+    a = pool_account!("Personal", 10, "TOKEN-AAA")
+    pool_account!("Work", 20, "TOKEN-BBB")
+    assert send_thread(ctx, "th_429b", :create, pooled(scenario: "text")).status == 200
+    a |> Ecto.Changeset.change(priority: 30) |> Repo.update!()
+    ClaudiverseServer.Proxy.Credentials.reset()
+    upstream_bearers()
+
+    assert send_thread(ctx, "th_429b", :continue, pooled(scenario: "pool")).status == 404
+    assert upstream_bearers() == ["Bearer TOKEN-AAA"]
+    assert Repo.get!(AnthropicAuth, a.id).status == "cooling_down"
+  end
+
+  test "a thread create may fail over (nothing exists yet) and is pinned where it was served", ctx do
+    pool_account!("Personal", 10, "TOKEN-AAA")
+    pool_account!("Work", 20, "TOKEN-BBB")
+    a = Repo.get_by!(AnthropicAuth, label: "Personal")
+    assert send_thread(ctx, "th_fo", :create, pooled(scenario: "pool")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-AAA", "Bearer TOKEN-BBB"]
+
+    # Personal is back and current again; the thread stays on Work.
+    # Re-read: the struct in hand still says "available", so a change to it would write nothing.
+    Repo.get!(AnthropicAuth, a.id) |> Ecto.Changeset.change(status: "available", cooldown_until: nil) |> Repo.update!()
+    ClaudiverseServer.Proxy.Credentials.reset()
+    assert send_thread(ctx, "th_fo", :continue, pooled(scenario: "text")).status == 200
+    assert upstream_bearers() == ["Bearer TOKEN-BBB"]
+  end
+
+  test "a thread request for a GLM or Mistral model is answered 404 and sent nowhere", ctx do
+    pool_account!("Work", 10, "TOKEN-BBB")
+
+    for model <- ["glm-5.3", "mistral-medium-3"], kind <- [:create, :continue] do
+      resp = send_thread(ctx, "th_glm", kind, pooled(scenario: "pool", model: model))
+      assert resp.status == 404
+      assert %{"error" => %{"type" => "not_found_error", "message" => "cv-proxy: threads are not available on " <> _}} = Jason.decode!(resp.body)
+    end
+
+    refute_receive {:upstream_saw, _}, 100
+    assert usage_rows() == []
+  end
+
+  test "the first thread request tells the operator once, on the pool's channel", ctx do
+    ClaudiverseServer.Proxy.Threads.reset(notice: true)
+    Phoenix.PubSub.subscribe(ClaudiverseServer.PubSub, AnthropicAuths.pool_topic())
+    pool_account!("Work", 10, "TOKEN-BBB")
+    send_thread(ctx, "th_n1", :create, pooled(scenario: "text", seat: "seat-n"))
+    assert_receive {"pool", %{"change" => "thread_api", "seat" => "seat-n", "kind" => "create", "text" => "THREAD API seen" <> _}}, 1_000
+    send_thread(ctx, "th_n1", :continue, pooled(scenario: "text", seat: "seat-n"))
+    refute_receive {"pool", %{"change" => "thread_api"}}, 200
+    # The router got the same broadcast; let it finish with the database while
+    # this test still owns the sandbox.
+    :sys.get_state(ClaudiverseServer.Notifications.Router)
+  end
+
+  test "evaluate_safeguards is recorded when its answer carries a usage, else not", ctx do
+    pool_account!("Work", 10, "TOKEN-BBB")
+    # The mock answers a messages-shaped stream (with usage) to any path.
+    resp = send_msgs(ctx, "s-sg", [user_msg("hi")], pooled(scenario: "pool", path: "/v1/messages/evaluate_safeguards"))
+    assert resp.status == 200
+    assert [%{account: "Work", input_tokens: 10, output_tokens: 7}] = usage_rows()
+    Process.sleep(150)
+    assert proxy_session("s-sg") == nil, "a safeguards check was observed as a turn"
+
+    # A plain JSON answer with a top-level usage (the shape is not measured).
+    assert send_msgs(ctx, "s-sg1", [user_msg("hi")], pooled(scenario: "json-usage", path: "/v1/messages/evaluate_safeguards")).status == 200
+    assert [_, %{account: "Work", input_tokens: 21, output_tokens: 3}] = usage_rows()
+
+    # Control: an answer without usage writes no row.
+    assert send_msgs(ctx, "s-sg2", [user_msg("hi")], pooled(scenario: "400-invalid", path: "/v1/messages/evaluate_safeguards")).status == 400
+    assert length(usage_rows()) == 2
   end
 
 end

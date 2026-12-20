@@ -8,6 +8,7 @@ import ForumPage from "./pages/ForumPage";
 import HandoffsPage from "./pages/HandoffsPage";
 import SchedulesPage from "./pages/SchedulesPage";
 import AccountsPage from "./pages/AccountsPage";
+import StatsPage from "./pages/StatsPage";
 import GitHubPage from "./pages/GitHubPage";
 import TrelloPage from "./pages/TrelloPage";
 
@@ -101,6 +102,14 @@ export default function App() {
         element={
           <ProtectedRoute>
             <AccountsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/stats"
+        element={
+          <ProtectedRoute>
+            <StatsPage />
           </ProtectedRoute>
         }
       />

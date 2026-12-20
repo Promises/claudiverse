@@ -1,4 +1,7 @@
+/* Its width is set: centred by auto margins in #root's flex column, it would size to its widest content. */
 .page {
+  width: 100%;
+  min-width: 0;
   padding: 2rem;
   max-width: 60rem;
   margin: 0 auto;
@@ -23,6 +26,38 @@
   font-size: 1.5rem;
   font-weight: 600;
   margin: 0;
+}
+
+.headerLink {
+  font-size: 0.9rem;
+  color: var(--link, #7cc4ff);
+}
+
+/* This week's capacity bar at the top (UsageGlance). */
+.glance {
+  border: 1px solid var(--border, #2e2e2e);
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  background: var(--surface, #161616);
+  margin: 0.75rem 0 1rem;
+}
+
+.glanceHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.4rem;
+}
+
+.glanceTitle {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.glanceLink {
+  font-size: 0.85rem;
+  color: var(--link, #7cc4ff);
 }
 
 .subtitle {
@@ -221,6 +256,10 @@
   background: var(--surface, #161616);
 }
 
+.enrol + .enrol {
+  margin-top: 1rem;
+}
+
 .enrolTitle {
   font-weight: 600;
   margin: 0 0 0.75rem;
@@ -228,6 +267,21 @@
 
 .step {
   margin-bottom: 1rem;
+}
+
+/* An API key card's billing-day editor: a short number field beside its button. */
+.billingDay {
+  margin-top: 0.9rem;
+}
+
+.inlineEditor {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.inlineEditor .input {
+  width: 6rem;
 }
 
 .stepLabel {

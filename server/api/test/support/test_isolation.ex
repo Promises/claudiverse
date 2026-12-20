@@ -41,6 +41,7 @@ defmodule ClaudiverseServer.TestIsolation do
     AutoResume.Server,
     ClaudiverseServer.GitHub.Poller,
     ClaudiverseServer.AutoRestart.Job,
+    ClaudiverseServer.UsageStats.Weekly,
     Hosts
   ]
 

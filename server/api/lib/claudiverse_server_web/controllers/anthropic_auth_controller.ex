@@ -194,14 +194,16 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
     do: conn |> put_status(:bad_request) |> json(%{error: "bad_request", detail: "code and verifier are required"})
 
   @doc """
-  `POST /api/anthropic_auths/api_key` — `{label, key?, priority?, billing?, ahead_until?}`:
+  `POST /api/anthropic_auths/api_key` — `{label, key?, priority?, billing?, ahead_until?, billing_day?}`:
   add a pay-per-token API key to the pool, or replace one (which also clears
   its spend cooldown). The key is checked with Anthropic first and never
   echoed. `billing` is "free" (a monthly allowance, leased by priority among
   the subscriptions) or "credit" (prepaid, leased after them all; default).
   `ahead_until` (ISO 8601 or unix seconds; null clears it) leases the key by
-  its priority, ahead of subscriptions, until then. Without `key`, only those
-  settings of an existing API key change.
+  its priority, ahead of subscriptions, until then. `billing_day` (1..31, a
+  number or numeric string; null clears it) is the day of the month the
+  account's spend limit or allowance resets; changing it clears a spend
+  cooldown. Without `key`, only those settings of an existing API key change.
   App or super token: every pooled seat may end up billed on it.
   """
   def api_key(conn, %{"label" => label, "key" => key} = params) when is_binary(label) and is_binary(key),
@@ -216,14 +218,24 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
   defp api_key_settings(conn, label, key, params) do
     if ClaudiverseServer.Accounts.app_powers?(conn.assigns[:token_context]) do
       ahead = params["ahead_until"]
+      day = billing_day(params["billing_day"])
+
       opts =
         [priority: to_int(params["priority"]), billing: params["billing"]] ++
-          if(Map.has_key?(params, "ahead_until"), do: [ahead_until: parse_dt(ahead)], else: [])
+          if(Map.has_key?(params, "ahead_until"), do: [ahead_until: parse_dt(ahead)], else: []) ++
+          if(Map.has_key?(params, "billing_day") and day != :error, do: [billing_day: day], else: [])
 
       result =
-        if ahead != nil and opts[:ahead_until] == nil,
-          do: {:error, "ahead_until must be ISO 8601 or unix seconds, or null"},
-          else: AnthropicAuths.add_api_key(label, key, opts)
+        cond do
+          ahead != nil and opts[:ahead_until] == nil ->
+            {:error, "ahead_until must be ISO 8601 or unix seconds, or null"}
+
+          day == :error ->
+            {:error, "billing_day must be a whole number from 1 to 31, or null"}
+
+          true ->
+            AnthropicAuths.add_api_key(label, key, opts)
+        end
 
       case result do
         {:ok, auth} -> json(conn, render_auth(auth))
@@ -236,6 +248,19 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
     end
   end
 
+  # An API key's billing day: nil (unset, or null to clear), 1..31, or :error.
+  # Strict, unlike to_int/1: "15th" or 15.5 is refused, not read as 15.
+  defp billing_day(nil), do: nil
+  defp billing_day(d) when is_integer(d) and d in 1..31, do: d
+
+  defp billing_day(d) when is_binary(d) do
+    case Integer.parse(String.trim(d)) do
+      {n, ""} -> billing_day(n)
+      _ -> :error
+    end
+  end
+
+  defp billing_day(_), do: :error
 
   defp who(%{email: e}) when is_binary(e), do: e
   defp who(%{uuid: u}) when is_binary(u), do: "account #{u}"
@@ -368,6 +393,9 @@ defmodule ClaudiverseServerWeb.AnthropicAuthController do
       ahead_until: a.ahead_until,
       # API keys: "free" (monthly allowance) or "credit" (prepaid).
       billing: a.billing,
+      # API keys: the day of the month (1..31) the spend limit or allowance
+      # resets; null is unknown (a spent key is then assumed to reset on the 1st).
+      billing_day: a.billing_day,
       account_email: a.account_email,
       account_uuid: a.account_uuid,
       status: effective_status(a),

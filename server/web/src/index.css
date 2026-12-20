@@ -26,6 +26,9 @@
   --err-fg: #b91c1c;
   --warning-bg: #fffbeb;
   --warning-border: #f59e0b;
+  /* Usage stats (the capacity bar): work's use and everything else. */
+  --usage-work: #7c3aed;
+  --usage-other: #0891b2;
 
   --sans: system-ui, -apple-system, sans-serif;
   --mono: ui-monospace, "Cascadia Code", "Fira Code", monospace;
@@ -62,6 +65,8 @@
     --err-fg: #f08a8a;
     --warning-bg: #2a2410;
     --warning-border: #8a6d1f;
+    --usage-work: #a78bfa;
+    --usage-other: #22d3ee;
   }
 }
 

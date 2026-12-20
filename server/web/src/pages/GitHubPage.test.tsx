@@ -21,6 +21,13 @@ vi.mock("../api/github", () => ({
   setExpiresOn: vi.fn(async () => token()),
   listSubscriptions: vi.fn(async () => []),
 }));
+// The Forgejo/Gitea section has its own test (ForgeSection.test.tsx).
+vi.mock("../api/forge", () => ({
+  listForgeTokens: vi.fn(async () => ({ tokens: [], vault_configured: true })),
+  addForgeToken: vi.fn(),
+  checkForgeToken: vi.fn(),
+  removeForgeToken: vi.fn(),
+}));
 const api = await import("../api/github");
 
 afterEach(() => {

@@ -108,6 +108,19 @@ defmodule ClaudiverseServer.Notifications.RouterPoolTest do
     assert pinged(l, ["@pool:reset"], @needs_reauth) == nil
   end
 
+  @thread_api %{"change" => "thread_api", "seat" => "w1", "kind" => "create", "model" => "claude-x",
+                "text" => "THREAD API seen: Claude Code sent POST /v1/messages/threads/{id}/messages (seat w1, create, claude-x)"}
+
+  test "the proxy's first thread request pings @pool and @pool:*, nobody else", %{listener: l} do
+    for watch <- [["@pool"], ["@pool:*"]] do
+      assert pinged(l, watch, @thread_api) =~ "THREAD API seen"
+      Router.ack(l.title, :all)
+      Room.mirror_messages(l.id, [%{"type" => "idle"}])
+    end
+
+    assert pinged(l, ["@pool:reset"], @thread_api) == nil
+  end
+
   test "a listener not watching @pool is not pinged", %{listener: l} do
     {:ok, _} = Router.subscribe(l.title, l.id, ["some-seat"])
     pool("degrade", 3)

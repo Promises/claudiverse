@@ -282,6 +282,9 @@ export const pending = (self) => api("/api/notify/pending?self=" + encodeURIComp
 // reads each; every repository the operator's tokens reach.
 export const githubSubscriptions = () => api("/api/github/subscriptions");
 export const githubRepos = () => api("/api/github/repos");
+// Forgejo/Gitea: what this user's seats watch (fj: titles, @forge), and how
+// each repository is read (with a token for its host, or without one).
+export const forgeSubscriptions = () => api("/api/forge/subscriptions");
 // Trello: what this user's seats watch (trello: titles, @trello) and the token
 // that reads each board; every open board the operator's tokens reach; one
 // board's open lists (a refusal is returned, not thrown, so a tool can say why).

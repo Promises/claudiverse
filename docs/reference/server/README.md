@@ -78,6 +78,7 @@ flowchart TB
 | [profiles-and-hosts.md](profiles-and-hosts.md) | Host agents and the `host:<name>` channel, spawn/stop/resume, profiles, rename, adopt |
 | [account-pool.md](account-pool.md) | Anthropic account enrolment, the vault, refresh, the usage poller, cooling, lease and failover |
 | [github.md](github.md) | The operator's GitHub tokens: adding, checking, how they are kept |
+| [forge.md](forge.md) | Forgejo and Gitea: optional tokens per forge, `fj:` subscriptions and their pings |
 | [api-proxy.md](api-proxy.md) | The `/proxy` relay to the Anthropic API, pooled credentials, the traffic observer |
 | [glm-models.md](glm-models.md) | GLM models (`glm-5.3`, `glm-5.3-flash`) through the proxy to Z.ai or OpenCode Go with the stored credentials, by priority; OpenCode Go credentials and their refresh; model picker rows |
 | [auto-resume.md](auto-resume.md) | One `continue` for a seat whose turn died on an empty pool or a server restart that cut its stream |
@@ -133,6 +134,7 @@ Every route in `router.ex`, and the page that documents it.
 | `/api/hosts*`, `POST /api/sessions/:id/stop`, `POST /api/sessions/:id/resume`, `/api/profiles*`, `/api/sessions/:id/adopt*`, `/api/join_codes`, `/api/join` | [profiles-and-hosts.md](profiles-and-hosts.md) |
 | `/api/anthropic_auths*` | [account-pool.md](account-pool.md) |
 | `/api/github/*` | [github.md](github.md) |
+| `/api/forge/*` | [forge.md](forge.md) |
 | `/proxy/*` | [api-proxy.md](api-proxy.md) |
 | `/api/forum/*` | [forum.md](forum.md) |
 | `/api/tasks*`, `POST /api/runners/heartbeat`, `GET /api/fleets` | [tasks-and-runners.md](tasks-and-runners.md) |

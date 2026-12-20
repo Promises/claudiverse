@@ -76,6 +76,11 @@ defmodule ClaudiverseServerWeb.Router do
     delete "/github/tokens/:id", GitHubController, :delete
     get "/github/subscriptions", GitHubController, :subscriptions
     get "/github/repos", GitHubController, :repos
+    get "/forge/tokens", ForgeController, :index
+    post "/forge/tokens", ForgeController, :create
+    post "/forge/tokens/:id/check", ForgeController, :check
+    delete "/forge/tokens/:id", ForgeController, :delete
+    get "/forge/subscriptions", ForgeController, :subscriptions
     get "/trello/tokens", TrelloController, :index
     post "/trello/tokens", TrelloController, :create
     post "/trello/tokens/:id/check", TrelloController, :check
@@ -217,6 +222,7 @@ defmodule ClaudiverseServerWeb.Router do
     get "/zai/keys", ZaiController, :index
     get "/zai/routes", ZaiController, :routes
     get "/usage_stats", UsageStatsController, :index
+    get "/usage/stats", UsageStatsController, :weekly
     post "/zai/keys", ZaiController, :create
     post "/zai/keys/:id/check", ZaiController, :check
     post "/zai/keys/:id/billing", ZaiController, :billing

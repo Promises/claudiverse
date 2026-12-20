@@ -1,5 +1,15 @@
 import Config
 
+# The web panel's base URL, which the apps link to (GET /api/usage/stats
+# "web_url"). Deployment config, never in the repo: the public export must not
+# carry a LAN address. Unset or empty = unknown (null).
+config :claudiverse_server,
+  web_url:
+    (case System.get_env("WEB_URL") do
+       url when is_binary(url) and url != "" -> String.trim_trailing(url, "/")
+       _ -> nil
+     end)
+
 # config/runtime.exs is executed for all environments, including
 # during releases. It is executed after compilation and before the
 # system starts, so it is typically used to load production configuration

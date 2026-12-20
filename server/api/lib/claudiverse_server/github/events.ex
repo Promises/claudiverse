@@ -15,7 +15,9 @@ defmodule ClaudiverseServer.GitHub.Events do
   here. Never a comment or a body. A seat that needs more reads it itself.
   """
 
-  @title_max 80
+  alias ClaudiverseServer.Notifications.PingText
+
+  @title_max PingText.title_max()
   @login ~r/\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\z/
 
   @doc """
@@ -186,44 +188,16 @@ defmodule ClaudiverseServer.GitHub.Events do
   end
 
   @doc ~S|One line: `GH PR merged: owner/repo#123 "title…" by someone — https://github.com/…`.|
-  def text(%{repo: repo, number: n, pr?: pr?, title: title, action: action, by: by, url: url}) do
-    kind = if pr?, do: "PR", else: if(pr? == false, do: "issue", else: "PR/issue")
-    "GH #{kind} #{action}: #{repo}##{n}#{quote_title(title)}#{if by, do: " by #{by}", else: ""} — #{url}"
-  end
+  def text(event), do: PingText.line("GH", event)
 
-  @doc "A title as a ping may carry it: one line, printable, at most #{@title_max} characters, quoted; or nothing."
-  def quote_title(nil), do: ""
-
-  def quote_title(title) when is_binary(title) do
-    clean = clean(title)
-
-    cond do
-      clean == "" -> ""
-      String.length(clean) > @title_max -> " \"" <> String.slice(clean, 0, @title_max - 1) <> "…\""
-      true -> " \"" <> clean <> "\""
-    end
-  end
-
-  def quote_title(_), do: ""
+  @doc "A title as a ping may carry it (PingText): one line, printable, at most #{@title_max} characters, quoted; or nothing."
+  defdelegate quote_title(title), to: PingText
 
   # Text a ping may carry: one line, printable, no quotes that could close its own.
-  defp clean(text) do
-    text
-    |> String.replace(~r/[\p{C}\p{Zl}\p{Zp}]+/u, " ")
-    |> String.replace(~r/["`]/, "'")
-    |> String.replace(~r/\s+/u, " ")
-    |> String.trim()
-  end
+  defp clean(text), do: PingText.clean(text)
 
   @doc "Whether ISO 8601 `at` is after `from` and at or before `to` (DateTimes)."
-  def within?(at, from, to) when is_binary(at) do
-    case DateTime.from_iso8601(at) do
-      {:ok, t, _} -> DateTime.compare(t, from) == :gt and DateTime.compare(t, to) != :gt
-      _ -> false
-    end
-  end
-
-  def within?(_, _, _), do: false
+  defdelegate within?(at, from, to), to: PingText
 
   defp base(repo, item, pr?) do
     n = item["number"]

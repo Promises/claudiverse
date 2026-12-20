@@ -19,19 +19,19 @@ defmodule ClaudiverseServerWeb.AutoRestartSettingsTest do
 
   test "off by default; an app token turns it on, any other is refused, and a bad value changes nothing", ctx do
     off = %{"auto_restart" => %{"enabled" => false, "min_idle_s" => 300}}
-    assert as(ctx.api) |> get("/api/settings") |> json_response(200) == off
+    assert as(ctx.api) |> get("/api/settings") |> json_response(200) |> Map.take(["auto_restart"]) == off
 
     assert %{"error" => "changing settings is app-only"} =
              as(ctx.api) |> put("/api/settings", %{auto_restart: %{enabled: true}}) |> json_response(403)
 
     on = %{"auto_restart" => %{"enabled" => true, "min_idle_s" => 300}}
-    assert as(ctx.app) |> put("/api/settings", %{auto_restart: %{enabled: true}}) |> json_response(200) == on
+    assert as(ctx.app) |> put("/api/settings", %{auto_restart: %{enabled: true}}) |> json_response(200) |> Map.take(["auto_restart"]) == on
 
     for bad <- [%{min_idle_s: 30}, %{min_idle_s: "600"}, %{enabled: "yes"}, %{enabled: nil}] do
       assert %{"error" => _} = as(ctx.app) |> put("/api/settings", %{auto_restart: bad}) |> json_response(400)
     end
 
-    assert as(ctx.api) |> get("/api/settings") |> json_response(200) == on
+    assert as(ctx.api) |> get("/api/settings") |> json_response(200) |> Map.take(["auto_restart"]) == on
     assert %{"auto_restart" => %{"min_idle_s" => 900, "enabled" => true}} =
              as(ctx.app) |> put("/api/settings", %{auto_restart: %{min_idle_s: 900}}) |> json_response(200)
   end

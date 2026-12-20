@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  addApiKey,
   completeAuthorization,
   deleteAuth,
   listAuths,
   refreshUsage,
   startAuthorization,
+  updateApiKeySettings,
   type AnthropicAuth,
   type AuthorizationStart,
   type UsageSnapshot,
@@ -17,6 +19,8 @@ import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import FreshSignIn from "../components/FreshSignIn";
 import { isAppOnlyError } from "../lib/appOnly";
 import { poolGroups } from "../lib/anthropicPool";
+import { getUsageStats, type UsageStats } from "../api/usageStats";
+import CapacityBar from "../components/CapacityBar";
 import styles from "./AccountsPage.module.css";
 
 const STATUS_CLASS: Record<string, string> = {
@@ -126,6 +130,81 @@ function Usage({ usage, checkedAt }: { usage: UsageSnapshot | null; checkedAt: s
   );
 }
 
+/**
+ * A billing day as typed: undefined when blank, the day when a whole number
+ * 1-31, else NaN (invalid). The server checks it too.
+ */
+function parseBillingDay(text: string): number | undefined {
+  if (text.trim() === "") return undefined;
+  const day = Number(text);
+  return Number.isInteger(day) && day >= 1 && day <= 31 ? day : NaN;
+}
+
+/** How an API key is billed and when its monthly cap resets, in words. */
+function apiKeyBillingText(auth: AnthropicAuth): string {
+  const day = auth.billing_day;
+  if (auth.billing === "free") {
+    return day
+      ? `Monthly allowance, resets on day ${day} of each month (its billing day). Billed per token; capped by the spend limit set in the Console.`
+      : "Monthly allowance; billing day not set, so a spent key is assumed to reset on the 1st. Set it below.";
+  }
+  const reset = day
+    ? `Its monthly spend limit resets on day ${day} of each month (its billing day).`
+    : "Billing day not set, so a key that hits its monthly spend limit is assumed to reset on the 1st. Set it below.";
+  return `Prepaid credit: real money, used only once every subscription is out. Capped by the spend limit set in the Console. ${reset}`;
+}
+
+/** An API key's billing day, edited in place: blank clears it. */
+function BillingDayEditor({ auth, onChanged }: { auth: AnthropicAuth; onChanged: () => void }) {
+  const [text, setText] = useState(auth.billing_day ? String(auth.billing_day) : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const day = parseBillingDay(text);
+  const valid = !Number.isNaN(day);
+  const id = `billing-day-${auth.id}`;
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateApiKeySettings({ label: auth.label, billing_day: day ?? null });
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={styles.billingDay}>
+      <label className={styles.stepLabel} htmlFor={id}>
+        Billing day
+      </label>
+      <div className={styles.inlineEditor}>
+        <input
+          id={id}
+          className={styles.input}
+          inputMode="numeric"
+          value={text}
+          placeholder="1–31"
+          onChange={(e) => setText(e.target.value)}
+          disabled={busy}
+        />
+        <button
+          className={styles.button}
+          onClick={save}
+          disabled={busy || !valid || (day ?? null) === (auth.billing_day ?? null)}
+        >
+          {busy ? "Saving…" : "Save billing day"}
+        </button>
+      </div>
+      {!valid && <p className={styles.hint}>Billing day must be a whole number from 1 to 31.</p>}
+      {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
+    </div>
+  );
+}
+
 function AuthCard({
   auth,
   onChanged,
@@ -201,11 +280,10 @@ function AuthCard({
       )}
 
       {isKey ? (
-        <div className={styles.hint}>
-          {auth.billing === "free"
-            ? "Monthly allowance, resets on the 1st. Billed per token; capped by the spend limit set in the Console."
-            : "Prepaid credit: real money, used only once every subscription is out. Capped by the spend limit set in the Console."}
-        </div>
+        <>
+          <div className={styles.hint}>{apiKeyBillingText(auth)}</div>
+          <BillingDayEditor key={auth.billing_day ?? ""} auth={auth} onChanged={onChanged} />
+        </>
       ) : (
         <Usage usage={auth.usage} checkedAt={auth.usage_checked_at} />
       )}
@@ -331,6 +409,143 @@ function EnrolForm({ onAdded }: { onAdded: () => void }) {
         </>
       )}
 
+      {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
+    </div>
+  );
+}
+
+/**
+ * Add an Anthropic API key (billed per token) to the pool. The server checks
+ * it with Anthropic before storing it, encrypted, and never sends it back, so
+ * the field is cleared once it is added.
+ */
+function ApiKeyForm({ onAdded }: { onAdded: () => void }) {
+  const [label, setLabel] = useState("");
+  const [key, setKey] = useState("");
+  const [billing, setBilling] = useState<"credit" | "free">("credit");
+  const [priority, setPriority] = useState("");
+  const [billingDay, setBillingDay] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const priorityValue = priority.trim() === "" ? undefined : Number(priority);
+  const priorityValid = priorityValue === undefined || Number.isInteger(priorityValue);
+  const billingDayValue = parseBillingDay(billingDay);
+  const billingDayValid = !Number.isNaN(billingDayValue);
+
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await addApiKey({
+        label: label.trim(),
+        key: key.trim(),
+        billing,
+        priority: priorityValue,
+        billing_day: billingDayValue,
+      });
+      setLabel("");
+      setKey("");
+      setPriority("");
+      setBillingDay("");
+      setBilling("credit");
+      onAdded();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={styles.enrol}>
+      <p className={styles.enrolTitle}>Add an API key</p>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="anthropic-key-label">
+          Key name
+        </label>
+        <input
+          id="anthropic-key-label"
+          className={styles.input}
+          value={label}
+          placeholder="api-key-console"
+          onChange={(e) => setLabel(e.target.value)}
+          disabled={busy}
+        />
+      </div>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="anthropic-key">
+          Anthropic API key
+        </label>
+        <input
+          id="anthropic-key"
+          type="password"
+          autoComplete="off"
+          className={styles.input}
+          value={key}
+          placeholder="sk-ant-…"
+          onChange={(e) => setKey(e.target.value)}
+          disabled={busy}
+        />
+      </div>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="anthropic-key-billing">
+          Billing
+        </label>
+        <select
+          id="anthropic-key-billing"
+          className={styles.input}
+          value={billing}
+          onChange={(e) => setBilling(e.target.value as "credit" | "free")}
+          disabled={busy}
+        >
+          <option value="credit">Prepaid credit: used only when every subscription is out</option>
+          <option value="free">Free monthly allowance: used by priority among the subscriptions</option>
+        </select>
+      </div>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="anthropic-key-priority">
+          Priority (optional)
+        </label>
+        <input
+          id="anthropic-key-priority"
+          className={styles.input}
+          inputMode="numeric"
+          value={priority}
+          placeholder="the server's default"
+          onChange={(e) => setPriority(e.target.value)}
+          disabled={busy}
+        />
+        {!priorityValid && <p className={styles.hint}>Priority must be a whole number.</p>}
+      </div>
+      <div className={styles.step}>
+        <label className={styles.stepLabel} htmlFor="anthropic-key-billing-day">
+          Billing day (1–31, optional)
+        </label>
+        <input
+          id="anthropic-key-billing-day"
+          className={styles.input}
+          inputMode="numeric"
+          value={billingDay}
+          placeholder="the day of the month its spend limit resets"
+          onChange={(e) => setBillingDay(e.target.value)}
+          disabled={busy}
+        />
+        {!billingDayValid && <p className={styles.hint}>Billing day must be a whole number from 1 to 31.</p>}
+      </div>
+      <p className={styles.hint}>
+        Checked with Anthropic before it is stored, encrypted. It is never shown again; to change
+        the key, add it again under the same name.
+      </p>
+      <div className={styles.actions}>
+        <button
+          className={styles.button}
+          onClick={add}
+          disabled={busy || !label.trim() || !key.trim() || !priorityValid || !billingDayValid}
+        >
+          {busy ? "Checking…" : "Add API key"}
+        </button>
+      </div>
       {error && (isAppOnlyError(error) ? <FreshSignIn /> : <div className={styles.error}>{error}</div>)}
     </div>
   );
@@ -580,6 +795,38 @@ function AuthGroups({ auths, onChanged }: { auths: AnthropicAuth[]; onChanged: (
   );
 }
 
+/**
+ * This week's capacity bar at a glance, linking to the usage page. Says
+ * nothing when the stats cannot be read: the accounts below still matter.
+ */
+function UsageGlance() {
+  const [stats, setStats] = useState<UsageStats | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    getUsageStats()
+      .then((s) => live && setStats(s))
+      .catch(() => live && setStats(null));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  if (!stats) return null;
+
+  return (
+    <section className={styles.glance} aria-label="Usage this week">
+      <div className={styles.glanceHeader}>
+        <span className={styles.glanceTitle}>Usage this week</span>
+        <Link to="/stats" className={styles.glanceLink}>
+          Breakdown &rarr;
+        </Link>
+      </div>
+      <CapacityBar compact size="small" capacity={stats.capacity.this} summary={stats.summary.this} />
+    </section>
+  );
+}
+
 export default function AccountsPage() {
   useDocumentTitle("Accounts");
   const [auths, setAuths] = useState<AnthropicAuth[]>([]);
@@ -621,7 +868,11 @@ export default function AccountsPage() {
       </Link>
       <div className={styles.header}>
         <h1 className={styles.title}>Anthropic accounts</h1>
+        <Link to="/stats" className={styles.headerLink}>
+          Usage stats
+        </Link>
       </div>
+      <UsageGlance />
       <p className={styles.subtitle}>
         Seats lease a token from this pool. Rate limits are per account, so a second account is
         headroom during a busy window — not unlimited capacity.
@@ -646,6 +897,7 @@ export default function AccountsPage() {
       )}
 
       <EnrolForm onAdded={load} />
+      <ApiKeyForm onAdded={load} />
 
       <div className={styles.header}>
         <h2 className={styles.title}>Z.ai Coding Plan</h2>

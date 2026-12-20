@@ -2,7 +2,7 @@
 
 The server reads GitHub with the operator's own tokens (`ClaudiverseServer.GitHub`), so seats can subscribe to pull requests and issues. This page covers the tokens (adding one, what the server learns about it, how it is kept) and the subscriptions: seats watch `gh:` titles with `cv_subscribe`, and `GitHub.Poller` reads GitHub and pings them.
 
-For the operator's view, see the web panel's [GitHub page](../services/web/github.md).
+For the operator's view, see the web panel's [GitHub page](../services/web/github.md). Forgejo and Gitea servers are read the same way by a module of their own: see [forge.md](forge.md).
 
 ## How it works
 
@@ -168,6 +168,7 @@ Any token (`cv_gh_repos`). `{"repos": [{"repo": "example-org/example-repo", "tok
 
 ## Related pages
 
+- [forge.md](forge.md): Forgejo and Gitea, the same rules for `fj:` titles
 - [account-pool.md](account-pool.md): the vault
 - [data-model.md](data-model.md): the `github_tokens` table
 - [Web panel: GitHub](../services/web/github.md)
@@ -175,6 +176,7 @@ Any token (`cv_gh_repos`). `{"repos": [{"repo": "example-org/example-repo", "tok
 ## Source
 
 - `server/api/lib/claudiverse_server/github.ex`, `github/client.ex`, `github/token.ex`, `github/cursor.ex`, `github/events.ex`, `github/poller.ex`
+- `server/api/lib/claudiverse_server/notifications/ping_text.ex`: the title cleaning and the ping line, shared with [forge.md](forge.md)
 - `server/api/lib/claudiverse_server/notifications/router.ex` (`watched/1`, `github/3`)
 - `server/api/lib/claudiverse_server_web/controllers/github_controller.ex`
 - `server/api/lib/claudiverse_server/anthropic_auths/vault.ex`

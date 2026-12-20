@@ -23,6 +23,11 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
     # API keys only: "free" (a monthly allowance; leased by priority among the
     # subscriptions) or "credit" (a prepaid balance; leased after them all).
     field :billing, :string, default: "credit"
+    # API keys only: the day of the month (1..31) its Console spend limit or
+    # monthly allowance resets, the account's billing day; null is unknown. A
+    # spend refusal that names no date cools the key until the next one
+    # (AnthropicAuths.next_billing_reset/2), else until the 1st.
+    field :billing_day, :integer
     field :account_email, :string
     # The account's stable id, from the token response (`account.uuid`).
     field :account_uuid, :string
@@ -71,6 +76,7 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
       :kind,
       :ahead_until,
       :billing,
+      :billing_day,
       :account_email,
       :account_uuid,
       :expires_at,
@@ -87,6 +93,7 @@ defmodule ClaudiverseServer.AnthropicAuths.AnthropicAuth do
     |> validate_required([:label])
     |> validate_inclusion(:kind, ["oauth", "api_key"])
     |> validate_inclusion(:billing, ["free", "credit"])
+    |> validate_number(:billing_day, greater_than_or_equal_to: 1, less_than_or_equal_to: 31)
     |> validate_inclusion(:status, @statuses)
     |> put_encrypted(attrs, :access_token)
     |> put_encrypted(attrs, :refresh_token)

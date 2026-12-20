@@ -42,6 +42,13 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
     mirrors itself (the mod) would otherwise be recorded twice.
   - The claudiverse token is required. Without it this would be an open relay
     to the Anthropic API for anything on the network.
+  - Which path a request is (a model call, a thread's, a side call such as
+    count_tokens) is asked of `Request.endpoint/2` only; nothing here matches
+    a path itself.
+  - A server-side thread (`/v1/messages/threads/<id>/messages`) of a pooled
+    seat runs on the account that created it, or is refused 404, never failed
+    over (Proxy.Threads); one for a GLM or Mistral model is refused 404 before
+    anything is sent.
   - A request whose top-level model is a GLM model (`glm-…`, Proxy.Glm) goes
     to Z.ai's Anthropic-compatible endpoint with one of the seat's user's Z.ai
     keys, or to OpenCode Go's with one of their OpenCode Go credentials
@@ -58,7 +65,8 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   alias ClaudiverseServer.Accounts
   alias ClaudiverseServer.AutoResume
   alias ClaudiverseServer.OpencodeGo
-  alias ClaudiverseServer.Proxy.{Credentials, Glm, GlmRoutes, KeepOnline, Observer, Request, ZaiKeys}
+  alias ClaudiverseServer.AnthropicAuths
+  alias ClaudiverseServer.Proxy.{Credentials, Glm, GlmRoutes, KeepOnline, Observer, Request, Threads, ZaiKeys}
   alias ClaudiverseServer.{SeatSettings, UsageStats}
   alias ClaudiverseServer.Proxy.MistralVibe
   alias ClaudiverseServer.Proxy.Numes
@@ -142,16 +150,27 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   defp proxy(conn, user, seat, path) do
     case read_full_body(conn, []) do
       {:ok, body, conn} ->
-        conn = assign(conn, :usage_ctx, %{user_id: user.id, seat: seat})
+        endpoint = Request.endpoint(path, body)
+
+        conn =
+          conn
+          |> assign(:usage_ctx, %{user_id: user.id, seat: seat})
+          |> assign(:endpoint, endpoint)
+
+        if thread?(endpoint), do: notice_thread(conn, seat, endpoint, body)
 
         observe =
           if Request.header(conn.req_headers, "x-claudiverse-observe") == "off",
             do: nil,
-            else: observe_request(conn, user, seat, path, body)
+            else: observe_request(conn, user, seat, endpoint, body)
 
-        resume = resume_key(conn, user, seat, path, body)
+        resume = resume_key(conn, user, seat, endpoint, body)
 
         cond do
+          # A thread lives at Anthropic; no GLM or Mistral provider has one.
+          (model = Glm.model(path, body)) && thread?(endpoint) ->
+            thread_unservable(conn, endpoint, model, observe)
+
           (model = Glm.model(path, body)) && MistralRequest.mistral?(model) ->
             forward_mistral(conn, path, body, model, observe, resume)
 
@@ -191,13 +210,159 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   # the account it hands back. Claude Code never sees the 429.
 
   defp forward_pooled(conn, path, body, observe, seat, resume) do
-    case Credentials.current(seat) do
+    case conn.assigns[:endpoint] do
+      {:thread, id, kind} when kind != :create ->
+        forward_pooled_thread(conn, path, body, observe, seat, resume, id)
+
+      # Everything else, a thread's create included: nothing exists at
+      # Anthropic yet, so a create may fail over like any request, and is
+      # pinned to whichever account answers it (anthropic_relay_opts/4).
+      _ ->
+        case Credentials.current(seat) do
+          {:ok, lease} ->
+            pooled_attempt(conn, path, body, observe, seat, lease, @pool_attempts, resume, false)
+
+          {:error, reason} ->
+            no_pool_account(conn, reason, resume)
+        end
+    end
+  end
+
+  # --- Server-side threads (Proxy.Threads) -------------------------------------
+  #
+  # A continue (or a thread request of a kind not known here) goes to the
+  # account its thread is pinned to, and to no other: a thread created on one
+  # account does not exist on another (ASSUMED; no real thread request seen
+  # yet). When that account cannot be leased, or answers that its limit is
+  # reached (cooled as any 429 is), or refuses the token, the seat gets a 404
+  # not_found_error, which is what an expired or unknown thread would get:
+  # Claude Code must already recover from that by starting a new thread with
+  # the whole history (ASSUMED: we could not see which answer its
+  # RouteTurnedAwayError fallback reacts to). An unpinned continue (the pins
+  # are in memory; after a restart) goes to the current lease, still without
+  # failover; whatever Anthropic answers is relayed, and a 2xx pins it there.
+
+  defp forward_pooled_thread(conn, path, body, observe, seat, resume, id) do
+    lease =
+      case Threads.lookup(id) do
+        {:ok, %{auth_id: auth_id, label: label}} ->
+          with {:error, reason} <- Credentials.pinned(auth_id, seat), do: {:unavailable, label, reason}
+
+        :none ->
+          Credentials.current(seat)
+      end
+
+    case lease do
       {:ok, lease} ->
-        pooled_attempt(conn, path, body, observe, seat, lease, @pool_attempts, resume, false)
+        thread_attempt(conn, path, body, observe, seat, lease, resume, id)
+
+      {:unavailable, label, reason} ->
+        Logger.warning("[proxy] thread #{id} (via #{seat}) is pinned to #{label}, which cannot be leased (#{inspect(reason)}); answered 404")
+        thread_gone(conn, id, "#{label}: #{reason_words(reason)}", observe)
 
       {:error, reason} ->
         no_pool_account(conn, reason, resume)
     end
+  end
+
+  # One account, one try. A short or request-specific 429 is relayed as any
+  # other (Claude Code retries it, on the same thread).
+  defp thread_attempt(conn, path, body, observe, seat, lease, resume, id) do
+    body = if lease.kind == "api_key", do: pad_system(conn, path, body), else: body
+
+    case forward(conn, path, body, observe, lease, resume) do
+      {:held, %{status: 429} = acc} ->
+        if limit_reached?(acc.headers) and not request_refused?(acc) do
+          Logger.warning("[proxy] #{lease.label} 429 limit reached on thread #{id} (via #{seat}); cooled, answered 404, no failover")
+          Credentials.pinned_refused(lease.auth_id, resets_at(acc.headers), seat)
+          thread_gone(acc.conn, id, "#{lease.label}: limit reached", observe)
+        else
+          relay_held(acc, observe)
+        end
+
+      {:held, %{status: 400} = acc} when lease.kind == "api_key" ->
+        if spend_refused?(acc) do
+          Logger.warning("[proxy] API key #{lease.label} refused for spend on thread #{id} (via #{seat}); cooled, answered 404")
+          Credentials.pinned_refused(lease.auth_id, spend_resumes_at(acc, lease.auth_id), seat, "API key spend limit or credit reached (400 via proxy)")
+          thread_gone(acc.conn, id, "#{lease.label}: spend limit reached", observe)
+        else
+          relay_held(acc, observe)
+        end
+
+      {:held, %{status: 401} = acc} ->
+        # The token is dead now: refreshed when it is the pool's current
+        # lease, as for any request; the thread is not retried on it.
+        Logger.warning("[proxy] #{lease.label} answered 401 on thread #{id} (via #{seat}); answered 404")
+        Credentials.unauthorized(lease.auth_id, seat)
+        thread_gone(acc.conn, id, "#{lease.label}: token refused", observe)
+
+      {:held, acc} ->
+        relay_held(acc, observe)
+
+      %Plug.Conn{} = conn ->
+        conn
+    end
+  end
+
+  defp thread_gone(conn, id, why, observe),
+    do: thread_refused(conn, "cv-proxy: thread #{id} is held by an account that is not available (#{why}); start a new thread", observe)
+
+  defp thread_unservable(conn, {:thread, id, kind}, model, observe) do
+    provider = if MistralRequest.mistral?(model), do: "Mistral", else: "the GLM/DeepSeek providers"
+    Logger.warning("[proxy] thread #{id} (#{kind}) for #{model}: threads are not available on #{provider}; answered 404")
+
+    thread_refused(
+      conn,
+      "cv-proxy: threads are not available on #{provider} (model #{model}); send the conversation without a thread",
+      observe
+    )
+  end
+
+  # Anthropic's own shape for an unknown resource, and the observer hears it
+  # as an answer (it counted the request in flight).
+  defp thread_refused(conn, message, observe) do
+    raw = Jason.encode!(%{type: "error", error: %{type: "not_found_error", message: message}})
+    finish_observe(observe, %{status: 404, headers: [{"content-type", "application/json"}], chunks: raw, aborted: false})
+
+    conn
+    |> put_resp_header("x-should-retry", "false")
+    |> api_error(404, "not_found_error", message)
+    |> halt()
+  end
+
+  defp reason_words(:cooling), do: "cooling down"
+  defp reason_words(:needs_reauth), do: "needs re-authorization"
+  defp reason_words(:removed), do: "removed from the pool"
+  defp reason_words(other), do: inspect(other)
+
+  defp thread?(endpoint), do: match?({:thread, _, _}, endpoint)
+
+  defp thread_kind({:thread, _id, kind}), do: kind
+  defp thread_kind(_endpoint), do: nil
+
+  # The operator hears that Claude Code uses threads: the first one this boot,
+  # then at most daily (Threads.notice?/0). The same channel as the pool's own
+  # events (@pool and @pool:* watchers, Notifications.Router). Never content:
+  # seat, kind, model and the path's shape.
+  defp notice_thread(conn, seat, {:thread, _id, kind}, body) do
+    if Threads.notice?() do
+      model = request_model(body) || "?"
+      shape = "#{conn.method} /v1/messages/threads/{id}/messages"
+
+      text =
+        "THREAD API seen: Claude Code sent #{shape} (seat #{seat || "?"}, #{kind}, #{model}); " <>
+          "the proxy pins pooled threads to their account and answers 404 when it is unavailable; verify behaviour"
+
+      Logger.warning("[proxy] " <> text)
+
+      Phoenix.PubSub.broadcast(
+        ClaudiverseServer.PubSub,
+        AnthropicAuths.pool_topic(),
+        {"pool", %{"change" => "thread_api", "seat" => seat, "kind" => to_string(kind), "model" => model, "text" => text}}
+      )
+    end
+  rescue
+    e -> Logger.warning("[proxy] thread notice failed: #{Exception.message(e)}")
   end
 
   # `failed_over` is whether this request already moved off an account on a
@@ -254,7 +419,7 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
 
       {:held, %{status: 400} = acc} when left > 1 ->
         if spend_refused?(acc) do
-          until = spend_resumes_at(acc)
+          until = spend_resumes_at(acc, lease.auth_id)
 
           Logger.warning(
             "[proxy] API key #{lease.label} refused for spend (via #{seat}): #{inspect(error_message(acc))}; " <>
@@ -328,10 +493,12 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
 
   defp spend_refused?(acc), do: Regex.match?(@spend_refusals, error_message(acc) || "")
 
-  # The date the API names, else the 1st of next month (UTC), when a monthly
-  # spend limit resets. A top-up before then needs the account re-enabled in
-  # the app.
-  defp spend_resumes_at(acc) do
+  # The date the API names, else the key's next billing day (00:00 UTC), when
+  # its monthly spend limit or allowance resets: that is the account's billing
+  # day, not the 1st. Only a key whose billing day is not set (unknown) falls
+  # back to the 1st of next month. A top-up before then needs the account
+  # re-enabled in the app.
+  defp spend_resumes_at(acc, auth_id) do
     with [_, y, mo, d | hm] <- Regex.run(@regain_at, error_message(acc) || ""),
          [h, mi] <- Enum.map(if(hm == [], do: ["0", "0"], else: hm), &String.to_integer/1),
          {:ok, date} <- Date.new(String.to_integer(y), String.to_integer(mo), String.to_integer(d)),
@@ -340,8 +507,15 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
       at
     else
       _ ->
-        today = Date.utc_today()
-        DateTime.new!(today |> Date.end_of_month() |> Date.add(1), ~T[00:00:00], "Etc/UTC")
+        # One read, on this rare path only: the lease does not carry it.
+        case AnthropicAuths.get_auth(auth_id) do
+          %{billing_day: day} when is_integer(day) ->
+            AnthropicAuths.spend_retry_at(DateTime.utc_now(), day)
+
+          _ ->
+            today = Date.utc_today()
+            DateTime.new!(today |> Date.end_of_month() |> Date.add(1), ~T[00:00:00], "Etc/UTC")
+        end
     end
   end
 
@@ -1195,7 +1369,7 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
       ttfb_ms: info[:ttfb_ms] || info[:waited_ms]
     })
 
-    if req.path == "/v1/messages" do
+    if Request.generation?(Request.endpoint(req.path)) do
       UsageStats.record(%{
         user_id: req.user.id,
         seat: req.seat,
@@ -1463,11 +1637,13 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   # whitespace-only one ("400 system: text content blocks must be non-empty",
   # then "...must contain non-whitespace text", both measured live 2026-11-27),
   # so the block carries "-". A string `system` becomes blocks with the dash
-  # one first. Anything that is not a POST /v1/messages with a system passes
-  # through byte for byte; a body that does not decode passes through too, so a
-  # broken request still reaches Anthropic to be refused there.
+  # one first. Anything that is not a POST model call (/v1/messages, or a
+  # thread's) with a system passes through byte for byte: count_tokens and the
+  # other side calls too (until 2026-12-18 a prefix match padded those); a
+  # body that does not decode passes through too, so a broken request still
+  # reaches Anthropic to be refused there.
   defp pad_system(%Plug.Conn{method: "POST"}, path, body) when is_binary(path) and is_binary(body) do
-    with true <- String.starts_with?(path, "/v1/messages"),
+    with true <- Request.generation?(Request.endpoint(path)),
          {:ok, json} when is_map(json) <- Jason.decode(body),
          blocks when is_list(blocks) and blocks != [] <- system_blocks(json["system"]),
          false <- already_padded?(blocks) do
@@ -1490,11 +1666,13 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
 
   # Returns the response observer for a model request, or nil. Never raises:
   # whatever happens here, the request still goes upstream.
-  defp observe_request(conn, user, seat, path, body) do
+  # Model calls only (Request.generation?/1): a side call (count_tokens,
+  # evaluate_safeguards, ...) carries messages that are not a turn, and was
+  # read as one until 2026-12-18.
+  defp observe_request(conn, user, seat, endpoint, body) do
     sid = Request.header(conn.req_headers, "x-claude-code-session-id")
 
-    if conn.method == "POST" and sid not in [nil, ""] and
-         String.starts_with?(path, "/v1/messages") do
+    if conn.method == "POST" and sid not in [nil, ""] and Request.generation?(endpoint) do
       json = Jason.decode!(body)
       class = Request.classify(conn.req_headers, json)
       agent_id = Request.header(conn.req_headers, "x-claude-code-agent-id")
@@ -1505,7 +1683,9 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
         messages: json["messages"] || [],
         model: json["model"],
         account: Request.account(json),
-        provides: provides(conn.req_headers)
+        provides: provides(conn.req_headers),
+        # A thread's continue may carry only the new messages (Observer.new_items/4).
+        thread: thread_kind(endpoint)
       })
 
       fn status, headers, raw, aborted ->
@@ -1546,8 +1726,8 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   # Whose main-loop model call this is, for auto-resume (AutoResume): the seat
   # it is reported for when its stream starts, ends or is refused. Nil for
   # anything else, and when tracking is off.
-  defp resume_key(conn, user, seat, path, body) do
-    if is_binary(seat) and conn.method == "POST" and path == "/v1/messages" and
+  defp resume_key(conn, user, seat, endpoint, body) do
+    if is_binary(seat) and conn.method == "POST" and Request.generation?(endpoint) and
          Application.get_env(:claudiverse_server, AutoResume, [])[:track] != false and
          Request.main_loop?(conn.req_headers, body) do
       {user.id, seat, Request.header(conn.req_headers, "x-claude-code-session-id")}
@@ -1592,35 +1772,73 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   end
 
   # Usage statistics for an Anthropic call (UsageStats): the account it went
-  # out on (a pool lease's label, else the seat's own login).
-  defp anthropic_relay_opts(conn, "/v1/messages", body, lease) do
+  # out on (a pool lease's label, else the seat's own login). Model calls, a
+  # thread's included, and evaluate_safeguards (auto mode's safety check, a
+  # billed call pool pacing must see) when its answer carries a usage: its
+  # answer's shape is NOT measured, so one without usage writes no row rather
+  # than a zero-token one. The other side calls (count_tokens, ...) are not
+  # recorded. A pooled thread's 2xx pins it to the lease's account here,
+  # wherever the request was served (a create may have failed over).
+  defp anthropic_relay_opts(conn, path, body, lease) do
+    endpoint = conn.assigns[:endpoint] || Request.endpoint(path, body)
+    safeguards? = Request.safeguards?(path)
+
     case conn.assigns[:usage_ctx] do
-      %{} = ctx ->
+      %{} = ctx when safeguards? ->
         [
           on_done: fn info ->
-            UsageStats.record(%{
-              user_id: ctx.user_id,
-              seat: ctx.seat,
-              provider: "anthropic",
-              account: if(lease, do: lease.label, else: "own login"),
-              model: info[:model] || request_model(body),
-              usage: info[:usage],
-              status: info[:status],
-              error: info[:error],
-              stop_reason: info[:stop_reason]
-            })
-
-            if info[:stop_reason] == "refusal",
-              do: Logger.warning("[proxy] #{ctx.seat}: #{info[:model] || request_model(body)} REFUSED (stop_reason refusal)")
+            if is_map(info[:usage]),
+              do: record_anthropic(ctx, info, body, lease)
           end
         ]
+
+      %{} = ctx ->
+        if Request.generation?(endpoint) do
+          [
+            on_done: fn info ->
+              record_anthropic(ctx, info, body, lease)
+              pin_thread(endpoint, info, lease, ctx.seat)
+            end
+          ]
+        else
+          []
+        end
 
       _ ->
         []
     end
   end
 
-  defp anthropic_relay_opts(_conn, _path, _body, _lease), do: []
+  defp pin_thread({:thread, id, kind}, %{kind: k, status: s}, %{auth_id: auth_id, label: label}, seat)
+       when k != :held and is_integer(s) and s in 200..299 do
+    case Threads.lookup(id) do
+      {:ok, %{auth_id: ^auth_id}} ->
+        :ok
+
+      _ ->
+        Logger.info("[proxy] thread #{id} (#{kind}, via #{seat}) pinned to #{label}")
+        Threads.pin(id, auth_id, label)
+    end
+  end
+
+  defp pin_thread(_endpoint, _info, _lease, _seat), do: :ok
+
+  defp record_anthropic(ctx, info, body, lease) do
+    UsageStats.record(%{
+      user_id: ctx.user_id,
+      seat: ctx.seat,
+      provider: "anthropic",
+      account: if(lease, do: lease.label, else: "own login"),
+      model: info[:model] || request_model(body),
+      usage: info[:usage],
+      status: info[:status],
+      error: info[:error],
+      stop_reason: info[:stop_reason]
+    })
+
+    if info[:stop_reason] == "refusal",
+      do: Logger.warning("[proxy] #{ctx.seat}: #{info[:model] || request_model(body)} REFUSED (stop_reason refusal)")
+  end
 
   # The model a request names, read from its first bytes (Claude Code writes
   # "model" first); for a refused call, whose answer names none.
@@ -1888,7 +2106,7 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
             kind: kind,
             status: acc.status,
             ttfb_ms: acc.ttfb_ms,
-            usage: answer && answer["usage"],
+            usage: (answer && answer["usage"]) || json_usage(acc, kind),
             model: answer && answer["model"],
             stop_reason: answer && answer["stop_reason"],
             prompt_tokens: if(kind == :ok, do: prompt_size(answer)),
@@ -1903,6 +2121,21 @@ defmodule ClaudiverseServerWeb.ProxyPlug do
   rescue
     e -> Logger.warning("[proxy] exchange not reported: #{Exception.message(e)}")
   end
+
+  # A top-level `usage` in a JSON answer that is not a message (an
+  # evaluate_safeguards answer, if it has one: its shape is not measured).
+  defp json_usage(acc, :ok) do
+    if String.contains?(Request.header(acc.headers, "content-type") || "", "json") do
+      case Jason.decode(IO.iodata_to_binary(acc.chunks)) do
+        {:ok, %{"usage" => u}} when is_map(u) -> u
+        _ -> nil
+      end
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp json_usage(_acc, _kind), do: nil
 
   # The answer as one message (its usage and model), from a stream or a body.
   defp answered(acc) do

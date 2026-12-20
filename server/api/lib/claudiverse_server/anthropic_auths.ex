@@ -121,7 +121,9 @@ defmodule ClaudiverseServer.AnthropicAuths do
   `GET /v1/models`; stored encrypted, never shown. Default priority 1000, so
   it is leased only when every subscription account is out (pick/1). Its cap
   is the operator's Console spend limit: a refusal for it cools the account
-  until the date the API names, else the 1st of next month (ProxyPlug).
+  until the date the API names, else the key's next billing day
+  (next_billing_reset/2), else, with no billing day set, the 1st of next month
+  (ProxyPlug).
 
   The same label again replaces the key and clears the cooldown: that is how
   the account comes back after a top-up. A label held by a subscription
@@ -133,16 +135,35 @@ defmodule ClaudiverseServer.AnthropicAuths do
   # - `billing`: "free" (a monthly allowance, leased by priority among the
   #   subscriptions) or "credit" (prepaid, leased after them all; the default);
   # - `ahead_until` (a DateTime, or nil for none): lease the key by its
-  #   priority, ahead of subscriptions, until then (pick/1).
+  #   priority, ahead of subscriptions, until then (pick/1);
+  # - `billing_day` (1..31, or nil for unknown): the day of the month its
+  #   Console spend limit or monthly allowance resets (next_billing_reset/2).
   #
   # `key` nil changes only those settings of an existing API key: no check, and
-  # its cooldown is left alone.
+  # its cooldown is left alone, except a spend cooldown when the billing day
+  # changes (below).
   def add_api_key(label, key, opts \\ [])
 
   def add_api_key(label, nil, opts) when is_binary(label) do
     case get_auth_by_label(String.trim(label)) do
       %AnthropicAuth{kind: "api_key"} = auth ->
-        attrs = for k <- [:priority, :billing, :ahead_until], Keyword.has_key?(opts, k), opts[k] != nil or k == :ahead_until, into: %{}, do: {k, opts[k]}
+        attrs =
+          for k <- [:priority, :billing, :ahead_until, :billing_day],
+              Keyword.has_key?(opts, k),
+              opts[k] != nil or k in [:ahead_until, :billing_day],
+              into: %{},
+              do: {k, opts[k]}
+
+        # A spend cooldown was computed from the reset day as it was then known
+        # (the 1st, or the old billing day), so once the billing day changes it
+        # is probably wrong: clear it. That is self-correcting, not a guess: a
+        # key that is still spent is refused on its next request and cooled
+        # again, until Anthropic's own date or the new billing day.
+        attrs =
+          if Map.has_key?(attrs, :billing_day) and attrs.billing_day != auth.billing_day and spend_cooled?(auth),
+            do: Map.merge(attrs, %{status: "available", cooldown_until: nil, cooldown_reason: nil}),
+            else: attrs
+
         stored = auth |> AnthropicAuth.changeset(attrs) |> Repo.update()
         with {:ok, _} <- stored, do: ClaudiverseServer.Proxy.Credentials.reset()
         stored
@@ -178,6 +199,7 @@ defmodule ClaudiverseServer.AnthropicAuths do
                 priority: opts[:priority] || (existing && existing.priority) || 1000,
                 ahead_until: Keyword.get(opts, :ahead_until, existing && existing.ahead_until),
                 billing: opts[:billing] || (existing && existing.billing) || "credit",
+                billing_day: Keyword.get(opts, :billing_day, existing && existing.billing_day),
                 scopes: "api_key"
               },
               label
@@ -190,6 +212,69 @@ defmodule ClaudiverseServer.AnthropicAuths do
   end
 
   def add_api_key(_, _, _), do: {:error, :bad_params}
+
+  # Cooled by a spend refusal (ProxyPlug's reason "API key spend limit or
+  # credit reached ..."), not by a rate limit.
+  defp spend_cooled?(%AnthropicAuth{status: "cooling_down", cooldown_reason: reason}) when is_binary(reason),
+    do: String.contains?(reason, "spend limit")
+
+  defp spend_cooled?(_), do: false
+
+  @doc """
+  When a key with billing day `day` (1..31) next resets, strictly after `now`:
+  this month's billing day if that is still ahead, else next month's, at 00:00
+  UTC. A day past the month's end is its last day (31 in February is the 28th
+  or 29th), as a monthly billing cycle anchored on the 31st has it.
+  """
+  def next_billing_reset(%DateTime{} = now, day) when is_integer(day) and day in 1..31 do
+    now = DateTime.shift_zone!(now, "Etc/UTC")
+    this_month = billing_reset_in(now.year, now.month, day)
+
+    if DateTime.compare(this_month, now) == :gt do
+      this_month
+    else
+      {y, m} = if now.month == 12, do: {now.year + 1, 1}, else: {now.year, now.month + 1}
+      billing_reset_in(y, m, day)
+    end
+  end
+
+  @spend_reset_grace_s 48 * 3600
+  @spend_retry_s 3600
+
+  @doc """
+  When to try a spent key with billing day `day` again, refused at `now`.
+
+  Inside the 48 hours after its billing day: in an hour. Anthropic does not
+  refill an allowance at 00:00 UTC on the billing day but at some later hour
+  of it (MEASURED 2026-12-20: api-key-2, billing day 20, was still "credit
+  balance is too low" at 00:00:24Z), and next_billing_reset/2 from that
+  moment is a whole month away, which parked a key for a month on the very
+  day it was due. Otherwise: its next billing day (next_billing_reset/2).
+  """
+  def spend_retry_at(%DateTime{} = now, day) when is_integer(day) and day in 1..31 do
+    now = DateTime.shift_zone!(now, "Etc/UTC")
+
+    if DateTime.diff(now, last_billing_reset(now, day)) < @spend_reset_grace_s,
+      do: DateTime.add(now, @spend_retry_s),
+      else: next_billing_reset(now, day)
+  end
+
+  # The billing day at or before `now`: this month's if it has come, else last month's.
+  defp last_billing_reset(now, day) do
+    this_month = billing_reset_in(now.year, now.month, day)
+
+    if DateTime.compare(this_month, now) != :gt do
+      this_month
+    else
+      {y, m} = if now.month == 1, do: {now.year - 1, 12}, else: {now.year, now.month - 1}
+      billing_reset_in(y, m, day)
+    end
+  end
+
+  defp billing_reset_in(year, month, day) do
+    day = min(day, Calendar.ISO.days_in_month(year, month))
+    DateTime.new!(Date.new!(year, month, day), ~T[00:00:00], "Etc/UTC")
+  end
 
   defp check_api_key(key) do
     base = Application.get_env(:claudiverse_server, :proxy_upstream, "https://api.anthropic.com")
@@ -219,6 +304,35 @@ defmodule ClaudiverseServer.AnthropicAuths do
     with %AnthropicAuth{} = auth <- pick(exclude) || {:error, :no_available_auth},
          {:ok, valid} <- valid_token(auth) do
       {:ok, lease_result(valid)}
+    end
+  end
+
+  @doc """
+  Lease ONE named account, for a request that must run on it (a pinned
+  thread, Proxy.Threads), or say why it cannot: `{:error, :removed |
+  :needs_reauth | :cooling}`. Leasable as `pick/1` would see it: outside any
+  cooldown, or the account the pool itself would hand out now (a margin-only
+  last resort, when every account is cooling). Without that second clause a
+  thread created on the last resort could never be continued on it.
+  """
+  def lease_auth(id) do
+    now = DateTime.utc_now()
+
+    case get_auth(id) do
+      nil ->
+        {:error, :removed}
+
+      %AnthropicAuth{status: "needs_reauth"} ->
+        {:error, :needs_reauth}
+
+      %AnthropicAuth{} = auth ->
+        cool? = match?(%DateTime{}, auth.cooldown_until) and DateTime.compare(auth.cooldown_until, now) != :lt
+
+        if cool? and not match?(%AnthropicAuth{id: ^id}, pick()) do
+          {:error, :cooling}
+        else
+          with {:ok, valid} <- valid_token(auth), do: {:ok, lease_result(valid)}
+        end
     end
   end
 
@@ -688,7 +802,7 @@ defmodule ClaudiverseServer.AnthropicAuths do
   # the key never jumps the margin whatever its priority says.
   #
   # The exception is a FREE key (billing "free": a monthly allowance that
-  # resets on the 1st, so unspent allowance is lost), or any key with
+  # resets on the account's billing day, so unspent allowance is lost), or any key with
   # `ahead_until` in the future: it competes with the subscriptions by
   # priority. A CREDIT key (a prepaid balance, real money) never does.
   # Operator 2026-11-27: "temporary before keys, but keys above work".

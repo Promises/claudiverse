@@ -4,6 +4,7 @@ import { addToken, checkToken, listSubscriptions, listTokens, removeToken, setEx
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useAuth } from "../contexts/AuthContext";
 import FreshSignIn from "../components/FreshSignIn";
+import ForgeSection from "./ForgeSection";
 import { hasAppPowers, isAppOnlyError } from "../lib/appOnly";
 import { expiryText, scopeText } from "../lib/github";
 import styles from "./AccountsPage.module.css";
@@ -278,6 +279,7 @@ export default function GitHubPage() {
 
       {!appOnly && !loading && !error && <Subscriptions subscriptions={subscriptions} />}
       {!appOnly && <AddForm onAdded={load} />}
+      {!appOnly && <ForgeSection />}
     </div>
   );
 }

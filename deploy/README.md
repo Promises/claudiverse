@@ -15,9 +15,24 @@ clients ──► proxy (Caddy, :PORT) ──► server-blue   ┐
 One row in `server_leases`, `active`, names the live copy
 (`ClaudiverseServer.Active`):
 
-- **The holder renews the lease every 2 s.** If it goes 10 s without renewing,
-  the other copy takes the lease. This is the automatic failover, measured at
-  about 9 s.
+- **The holder renews the lease every 2 s, for 40 s each time.** Once the
+  lease has run out, the other copy takes it: this is the automatic failover.
+  (The lease was 10 s, measured failover about 9 s, until 2026-12-20: the
+  database then stopped writes for ~20 s and ~23 s, the lease ran out, and
+  the live copy stepped down and restarted, twice in one morning.)
+- **A busy database does not cost the lease.** When a renewal fails or hangs
+  (`Database busy`, locked, a stalled query), the holder stays live and
+  retries every 0.5 s: the lease row still names it until the last
+  `expires_ms` it wrote, and the other copy cannot take it before then. It
+  logs `lease renewal failed (…); still held until <time>, retrying`.
+- **The holder stops being live 8 s before its lease runs out** (its
+  deadline) if no renewal has got through by then. Each renewal is abandoned
+  at the deadline, and `/api/health/active` checks the deadline itself
+  without asking the lease process, so the old copy answers 503 and stops its
+  live-only work strictly before the other copy may take over. The two copies
+  run on one host and share its clock, which this relies on.
+- **Only a lease row that names the other copy steps the holder down at
+  once** (a deploy's take-over). A standby whose claims fail stays a standby.
 - **Only the holder starts the live-only work:**
   - zombie sweep
   - scheduler
@@ -30,9 +45,14 @@ One row in `server_leases`, `active`, names the live copy
   On a standby, these would mark every seat stopped, fire schedules twice, or
   call Anthropic and GitHub twice. They start when the copy takes the lease.
 - **`/api/health/active` answers 200 only on the holder.** It answers 503 on
-  the standby. The proxy routes by this check.
+  the standby. The proxy routes by this check. When the lease row cannot be
+  read within 1 s, the holder answers from its own deadline instead of
+  failing the check.
 - **A copy that loses the lease stops its VM.** Docker starts it again as the
   standby, and every connection it held reconnects through the proxy.
+- **A holder that hangs** leaves no live copy until its lease runs out: up to
+  40 s, against 10 s before. A holder that stops releases the lease, and one
+  that crashes and is restarted claims its own lease back at boot.
 
 A server started without `CLAUDIVERSE_NODE` is a single copy (dev, tests, a
 one-server install). It is always live and nothing changes for it.
@@ -74,6 +94,11 @@ Measured locally on 2026-10-18:
 | Switch under traffic (one request every 100 ms) | 372 | 0 |
 | Kill the live copy | 99 | 0 (requests waited up to ~9 s at the proxy) |
 | Deploy a release that crashes at boot | 767 | 0 (live copy untouched) |
+
+These were measured with the 10 s lease. With the 40 s lease, a live copy
+that is killed and not restarted is replaced only once its lease runs out,
+up to 40 s later. The proxy holds a request for at most 20 s
+(`lb_try_duration`), so requests in that gap fail. Not measured yet.
 
 ## Rules
 

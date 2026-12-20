@@ -81,8 +81,14 @@ export interface AnthropicAuth {
   label: string;
   /** "oauth" (a subscription login) or "api_key" (billed per token). Absent on older servers. */
   kind?: "oauth" | "api_key";
-  /** API keys: "free" (monthly allowance, resets on the 1st) or "credit" (prepaid balance). */
+  /** API keys: "free" (monthly allowance, resets on the billing day) or "credit" (prepaid balance). */
   billing?: "free" | "credit";
+  /**
+   * API keys: the day of the month (1-31) the Console spend limit or monthly
+   * allowance resets, the account's billing day. Null: unknown, and a spent
+   * key is assumed to reset on the 1st.
+   */
+  billing_day?: number | null;
   /** API keys: leased by priority among the subscriptions until then. */
   ahead_until?: string | null;
   account_email: string | null;
@@ -125,6 +131,44 @@ export function completeAuthorization(params: {
   priority?: number;
 }): Promise<AnthropicAuth> {
   return request<AnthropicAuth>("/api/anthropic_auths/complete", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+/**
+ * Add a pay-per-token Anthropic API key to the pool (app sign-in only). The
+ * server checks the key with Anthropic before it stores it, encrypted, and
+ * never sends it back. `billing` "credit" (prepaid, the default) is leased
+ * only after every subscription; "free" (a monthly allowance) by `priority`
+ * among the subscriptions.
+ */
+export function addApiKey(params: {
+  label: string;
+  key: string;
+  billing: "free" | "credit";
+  priority?: number;
+  billing_day?: number;
+}): Promise<AnthropicAuth> {
+  return request<AnthropicAuth>("/api/anthropic_auths/api_key", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+/**
+ * Change the settings of an existing API key, found by its label, without
+ * sending the key: nothing is checked with Anthropic. `billing_day` null
+ * clears it; changing it clears a spend cooldown, which was computed from the
+ * old reset day (a key still spent is refused and cooled again).
+ */
+export function updateApiKeySettings(params: {
+  label: string;
+  billing_day?: number | null;
+  billing?: "free" | "credit";
+  priority?: number;
+}): Promise<AnthropicAuth> {
+  return request<AnthropicAuth>("/api/anthropic_auths/api_key", {
     method: "POST",
     body: JSON.stringify(params),
   });

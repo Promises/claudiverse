@@ -128,6 +128,9 @@ export default function DashboardPage() {
           <Link to="/accounts" className={styles.navLink}>
             Accounts
           </Link>
+          <Link to="/stats" className={styles.navLink}>
+            Usage
+          </Link>
           <Link to="/github" className={styles.navLink}>
             GitHub
           </Link>
